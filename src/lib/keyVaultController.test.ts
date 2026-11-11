@@ -212,7 +212,9 @@ function world(flavor: Flavor = 'fixed') {
     for (const [n, v] of Object.entries(keys)) conv[n] = k(v);
     w.remote.set(wallet, sealKeyVault(sealWith, { conv, chan: {} }));
   };
-  return { w, clock, ctl, keySource, vault, addKey, switchTo, seedRemote };
+  /** The controller's dependencies (for direct `runPublish` calls). */
+  const ctlDeps = () => ({ ...io, ensureBackupKey });
+  return { w, clock, ctl, keySource, vault, addKey, switchTo, seedRemote, ctlDeps };
 }
 
 // --- the pre-fix flow (keyVault.ts @ web 0.83.0), deps injected -------------------
@@ -592,7 +594,7 @@ test('a publish requested during restore waits for it, then ONE publish with the
   h.addKey('new2');
   await settle();
   await h.clock.advance(3_600_000);
-  assert.equal(h.w.fetchCalls, 1);
+  assert.equal(h.w.fetchCalls, 2, 'one restore + one re-read of the remote right before sealing');
   assert.equal(h.w.publishes.length, 1);
   assert.deepEqual(h.w.publishes[0].keys, ['new', 'new2', 'x', 'y']);
 });
@@ -603,7 +605,7 @@ test('backupNow during an in-flight restore: one fetch, published keyring is a s
   h.w.local.conv['new'] = k(3);
   h.ctl.tryRestore();
   assert.equal(await h.ctl.backupNow(), 'published');
-  assert.equal(h.w.fetchCalls, 1);
+  assert.equal(h.w.fetchCalls, 2, 'one restore + one pre-seal re-read');
   assert.deepEqual(h.w.publishes.map((p) => p.keys), [['new', 'x', 'y']]);
 });
 
@@ -672,13 +674,13 @@ test('A -> B -> A without a session clear: generation change voids the "done" st
   h.addKey('dm');
   await settle();
   await h.clock.advance(4_000);
-  assert.equal(h.w.fetchCalls, 1);
+  assert.equal(h.w.fetchCalls, 2, 'restore + pre-seal re-read');
   h.w.wallet = B; h.w.gen++;
   h.w.wallet = A; h.w.gen++;
   assert.equal(h.ctl.status().restore, 'idle');
   h.addKey('dm2');
   await settle();
-  assert.equal(h.w.fetchCalls, 2, 'restored again for the new generation');
+  assert.equal(h.w.fetchCalls, 3, 'restored again for the new generation');
 });
 
 test('a debounce armed for A that fires after the account changed asks nobody to sign and sends nothing', async () => {
@@ -913,4 +915,125 @@ test('key source: an all-zero derived key is never cached or handed out', async 
   });
   assert.equal(await src.ensure(), null);
   assert.equal(src.cachedWallet(), null);
+});
+
+// --- (8) keyring adoption (web 0.85.0): merge the remote before EVERY seal ------------------
+
+test('every publish RE-OPENS and merges the remote first: keys another device added after our restore survive', async () => {
+  const h = world();
+  h.seedRemote(A, { 'x': 1 });
+  assert.equal(await h.ctl.ensureRestored(), 'done');
+  // Another device of A publishes a bigger vault after our restore.
+  h.seedRemote(A, { 'x': 1, 'other-device': 5 });
+  h.w.local.conv['mine'] = k(3);
+  assert.equal(await h.ctl.backupNow(), 'published');
+  assert.deepEqual(h.w.publishes.at(-1)!.keys, ['mine', 'other-device', 'x']);
+});
+
+test('negative control: without the pre-seal merge the other device\'s key is overwritten', async () => {
+  const h = world();
+  h.seedRemote(A, { 'x': 1 });
+  assert.equal(await h.ctl.ensureRestored(), 'done');
+  h.seedRemote(A, { 'x': 1, 'other-device': 5 });
+  h.w.local.conv['mine'] = k(3);
+  const out = await runPublish({
+    ...h.ctlDeps(), canPublish: () => true, remote: null,
+  });
+  assert.equal(out, 'published');
+  assert.deepEqual(h.w.publishes.at(-1)!.keys, ['mine', 'x'], 'the shape the merge prevents');
+});
+
+test('a remote that became unreadable before the seal: nothing sent, restore BLOCKED (unreadable); Replace overwrites without merging', async () => {
+  const h = world();
+  h.seedRemote(A, { 'x': 1 });
+  assert.equal(await h.ctl.ensureRestored(), 'done');
+  h.seedRemote(A, { 'x': 1 }, KEY[B]); // now sealed under a key we cannot open
+  h.w.local.conv['mine'] = k(3);
+  assert.equal(await h.ctl.backupNow(), 'unreadable');
+  await settle();
+  assert.equal(h.w.sendAttempts, 0);
+  assert.deepEqual(h.ctl.status(), { ...h.ctl.status(), restore: 'blocked', blockReason: 'unreadable' });
+  assert.equal(await h.ctl.replace({ wallet: A, generation: h.w.gen }), 'published');
+  assert.equal(h.w.publishes.at(-1)!.sealedFor, A);
+});
+
+test('a refused export (keyring vault_too_large / opaque_overflow) is "paused": nothing sealed or sent, no backoff loop', async () => {
+  const h = world();
+  h.w.local.conv['mine'] = k(3);
+  assert.equal(await h.ctl.ensureRestored(), 'done');
+  let refuse = true;
+  const snapshot = h.ctlDeps().snapshot;
+  const out = await runPublish({
+    ...h.ctlDeps(), canPublish: () => true, remote: h.ctlDeps(),
+    snapshot: () => { if (refuse) throw Object.assign(new Error('too large'), { code: 'vault_too_large' }); return snapshot(); },
+    classifySnapshotError: (e) => ((e as { code?: string }).code === 'vault_too_large' ? 'paused' : null),
+  });
+  assert.equal(out, 'paused');
+  assert.equal(h.w.sendAttempts, 0);
+  refuse = false;
+  // an unclassified snapshot error is rethrown (the controller turns it into `failed`)
+  await assert.rejects(runPublish({
+    ...h.ctlDeps(), canPublish: () => true, remote: null,
+    snapshot: () => { throw new Error('boom'); },
+  }));
+});
+
+// --- audit r100 -------------------------------------------------------------------------
+
+test('B1: a 404 before the seal for a vault this device has SEEN → missing: nothing published, restore BLOCKED; only Replace publishes', async () => {
+  const h = world();
+  h.seedRemote(A, { 'x': 1 });
+  assert.equal(await h.ctl.ensureRestored(), 'done'); // sets the marker
+  h.w.remote.delete(A); // this node lost its copy
+  h.w.local.conv['mine'] = k(3);
+  assert.equal(await h.ctl.backupNow(), 'missing');
+  await settle();
+  assert.equal(h.w.sendAttempts, 0, 'the vault that exists elsewhere is never overwritten');
+  assert.equal(h.ctl.status().restore, 'blocked');
+  assert.equal(h.ctl.status().blockReason, 'missing');
+  // the user-confirmed Replace may publish (no pre-seal re-read loop)
+  assert.equal(await h.ctl.replace({ wallet: A, generation: h.w.gen }), 'published');
+  assert.equal(h.w.publishes.at(-1)!.sealedFor, A);
+});
+
+test('B1 control: a FIRST backup (no marker, 404) still publishes; an unknown marker waits', async () => {
+  const h = world();
+  h.w.local.conv['mine'] = k(3);
+  assert.equal(await h.ctl.backupNow(), 'published');
+  // unknown marker (storage not pointed at the wallet) → blocked, nothing sent
+  const h2 = world();
+  h2.w.local.conv['mine'] = k(3);
+  assert.equal(await h2.ctl.ensureRestored(), 'done');
+  h2.w.scopeMismatch = true;
+  const out = await runPublish({ ...h2.ctlDeps(), canPublish: () => true, remote: h2.ctlDeps() });
+  assert.equal(out, 'blocked');
+  assert.equal(h2.w.sendAttempts, 0);
+});
+
+test('B1 negative control: without the marker check the 404 after "seen" overwrites the vault', async () => {
+  const h = world();
+  h.seedRemote(A, { 'x': 1 });
+  assert.equal(await h.ctl.ensureRestored(), 'done');
+  h.w.remote.delete(A);
+  h.w.local.conv['mine'] = k(3);
+  const out = await runPublish({
+    ...h.ctlDeps(), canPublish: () => true, remote: { ...h.ctlDeps(), seenMarker: () => false },
+  });
+  assert.equal(out, 'published', 'the shape the marker check prevents');
+});
+
+test('W1: the pre-seal re-read fails → failed: nothing published, retried with backoff', async () => {
+  const h = world();
+  h.seedRemote(A, { 'x': 1 });
+  assert.equal(await h.ctl.ensureRestored(), 'done');
+  h.w.fetchFails = true;
+  h.w.local.conv['mine'] = k(3);
+  assert.equal(await h.ctl.backupNow(), 'failed');
+  await settle();
+  assert.equal(h.w.sendAttempts, 0, 'never sealed without the remote merged');
+  assert.equal(h.ctl.status().failStreak, 1, 'a retry is scheduled');
+  h.w.fetchFails = false;
+  await h.clock.advance(60_000);
+  assert.equal(h.w.publishes.length, 1);
+  assert.deepEqual(h.w.publishes[0]!.keys, ['mine', 'x']);
 });

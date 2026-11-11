@@ -213,11 +213,10 @@ export async function generateWallet(): Promise<string> {
  *
  * IMPORTANT: device registration requires a fresh wallet signature from the
  * Klever Extension via `signMessage()`. On a cold page reload the extension
- * is not yet initialized (`Provider not init yet`) and `signMessage()` falls
- * back to the device key signing its own claim, which the L2 node correctly
- * rejects. To avoid the noisy 500/403 error on every reload, we skip the
- * call entirely when the extension isn't ready and just mark the mapping
- * as needing user attention. The user can fix it by clicking "Wallet
+ * is not yet initialized (`Provider not init yet`) and there is no wallet
+ * signature to send (a device-signed claim is rejected by the node, so none is
+ * attempted). We skip the call entirely when the extension isn't ready and
+ * just mark the mapping as needing user attention. The user can fix it by clicking "Wallet
  * verbinden" again, which calls connectKleverExtension() with a hot
  * extension instance.
  */
@@ -234,8 +233,8 @@ async function ensureDeviceRegistered(
   // load, but signMessage() throws "Provider not init yet" until the user
   // explicitly clicks "Wallet verbinden" and we call kleverWeb.initialize().
   // On a cold reload there's no way to get a real wallet signature without
-  // that interaction, and the device-fallback path is correctly rejected by
-  // the L2 node. So we just attempt the register and treat the specific
+  // that interaction (and a device-signed claim is rejected by the L2 node,
+  // so none is sent). So we just attempt the register and treat the specific
   // "Provider not init" failure as an expected skip — not an error. The
   // user re-triggers registration by clicking "Wallet verbinden" later.
   try {
@@ -342,6 +341,10 @@ export async function connectKleverExtension(extensionAddress: string): Promise<
         console.warn('Device registration failed, continuing without mapping:', errMsg);
         setDeviceMappingFailed(true);
         setDeviceMappingError(errMsg);
+        // Never loop into a second wallet prompt: the retry exists only for the
+        // 409 fresh-device case above (audit N4 — a refused/failed wallet
+        // signature, DEVICE_LINK_SIG_REQUIRED, must not ask again).
+        break;
       }
     }
     if (registered) {
@@ -455,11 +458,23 @@ if (typeof window !== 'undefined' && import.meta.env.DEV) {
 }
 
 /**
+ * Sentinel error message: the wallet did not (or could not) sign the device
+ * claim. Since l2-node 0.142.0 the node rejects a device-signed claim (401),
+ * so there is no fallback — the UI shows `device_link_sig_required` instead of
+ * the raw error.
+ */
+export const DEVICE_LINK_SIG_REQUIRED = 'wallet-signature-required';
+
+/**
  * Register a device key on the L2 node under a wallet address.
  *
  * 1. Builds the claim string: "ogmara-device-claim:{network}:{pubkey}:{wallet}:{ts}"
- * 2. Klever Extension signs it (Klever message format)
+ * 2. The WALLET (Klever Extension / K5) signs it (Klever message format)
  * 3. Submits to the node via POST /api/v1/devices/register
+ *
+ * The wallet signature is mandatory (spec 05 §8.4 item 5): the node no longer
+ * accepts a claim the device signed for itself, so when the wallet cannot sign
+ * this throws `DEVICE_LINK_SIG_REQUIRED` and the device stays unlinked.
  */
 async function registerDeviceOnNode(
   signer: WalletSigner,
@@ -471,35 +486,30 @@ async function registerDeviceOnNode(
     await getClient().getNetwork(),
   );
 
-  // Try wallet signature first (desktop Klever Extension), then device-signed fallback
-  let sigHex: string | null = null;
-  let sigSource: 'klever-extension' | 'device-fallback' = 'device-fallback';
+  let sigHex: string;
   try {
     const result = await signMessage(claimString);
     // Normalize across wallet encodings (Extension hex / K5 base64-of-hex) → hex.
     sigHex = Array.from(normalizeWalletSig(result), (b) =>
       b.toString(16).padStart(2, '0'),
     ).join('');
-    sigSource = 'klever-extension';
   } catch (e: any) {
     const errMsg = e?.message || String(e);
     // "Provider not init yet" = Klever Extension installed but not yet
-    // initialize()-d (e.g. cold page reload, no user interaction). Bail out
-    // instead of submitting a device-signed claim that the L2 node rejects.
+    // initialize()-d (e.g. cold page reload, no user interaction). Expected
+    // on session restore; the caller treats it as a skip.
     if (errMsg.includes('Provider not init') || errMsg.includes('not available')) {
       throw new Error('Provider not init yet');
     }
-    console.warn('[register] signMessage failed, will use device fallback:', errMsg);
+    // No device-signed fallback: the node rejects it (401). Ask the user to
+    // let the wallet sign instead.
+    console.warn('[register] wallet did not sign the device claim:', errMsg);
+    throw new Error(DEVICE_LINK_SIG_REQUIRED);
   }
-
-  if (!sigHex) {
-    // Device signs the claim itself (K5 mobile browser fallback)
-    const sigBytes = await signer.signKleverMessage(new TextEncoder().encode(claimString));
-    sigHex = Array.from(sigBytes, b => b.toString(16).padStart(2, '0')).join('');
-  }
+  if (!sigHex) throw new Error(DEVICE_LINK_SIG_REQUIRED);
 
   console.info(
-    `[register] POST /devices/register — sig source: ${sigSource}, ` +
+    `[register] POST /devices/register — sig source: wallet, ` +
     `wallet: ${walletAddress.slice(0, 12)}…${walletAddress.slice(-6)}, ` +
     `device pubkey: ${signer.publicKeyHex.slice(0, 12)}…, ` +
     `auth header address: ${signer.walletAddress ? signer.deviceAddress : signer.address}`,

@@ -5,6 +5,495 @@ All notable changes to the Ogmara web application will be documented in this fil
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.85.0] - 2026-11-03
+
+Private-channel "verify before cover" (protocol §3.9.2, spec 05 §8.4 item 5)
+and node-arbitrated key epochs (protocol §8.1.5; requires l2-node 0.143.0+
+`key_commitment_v1` and `@ogmara/sdk` 0.68.0). Before wrapping a private
+channel's epoch key to another member, the client now re-verifies that
+member's signed membership evidence itself instead of trusting its node's
+member list. Every new channel key epoch is established or adopted through
+the SDK's shared `establishEpochKey` protocol (the client's own
+stagger/tie-break protocol is gone — it could fork an epoch for good). Public
+(encrypted) channels keep their cover rules but never rotate. Includes the
+fixes from both audit rounds of the verify-before-cover work (noted inline).
+
+**Behaviour change users will see:** after a removal (kick/ban/leave) from a
+private channel, members re-key and can send again only once the new key is
+FINAL on the node — about 2 minutes. The chat shows "Re-keying the channel…"
+meanwhile; sending reports the same and keeps the text. Only the very first
+key of a brand-new channel whose only member is its creator is used
+immediately.
+
+**Behaviour change — hard requirement l2-node ≥ 0.143.0** (deploy order:
+node fleet first; the testnet fleet runs 0.143.0). Encrypted-channel keys
+received from a node are used to SEND only after they verify against the
+node's key commitment and an author-verified wrap. On a node without the
+commitment endpoint (pre-0.143.0) members that did not establish the key
+themselves cannot send in encrypted channels (decryption keeps working).
+
+### Added
+
+- **Verify before cover for private channels** (new `lib/privateCover.ts`,
+  wired into `lib/channelCrypto.ts`). Every cover path — cover-on-join (chat
+  view + the sidebar's `channel_members_changed` handler), first-epoch
+  establish and removal rotation — passes the member list through the SDK's
+  `filterVerifiedMembers` (`POST /channels/{id}/member-proofs`) and wraps the
+  key only to our own wallet (always included explicitly) plus the members
+  that verify. Positive verdicts use a per-account `MemberProofCache`
+  (replaced, not cleared, on every account change and captured per pass).
+- **Only wallet-bound enc keys on private channels.** Each target device row
+  goes through `verifyEncKeyBinding`; `invalid` AND `unbound` rows are never
+  wrapped to (pre-mainnet decision, no legacy exception — a node could mint
+  an unbound row for any wallet). Per device, a bound row always beats an
+  unbound one and the newest signed `ts` wins deterministically, so a
+  node-supplied `created_at` can no longer shadow a bound row.
+- **Own enc-key re-bind** (`lib/encBindingPolicy.ts`, `deviceEnc.ts`). The
+  binding check now verifies our own row's wallet signature. A built-in
+  wallet whose own row is not wallet-bound re-publishes its
+  `DeviceEncBinding` (same enc key, fresh timestamp — re-binds it) on the
+  next restore/connect, silently and guarded by scope + switch generation.
+  For Klever Extension / K5 accounts that would be a NEW wallet prompt on a
+  path that shows none today, so it is skipped and logged; their marker is
+  cleared on disconnect, so the next connect re-publishes through the
+  existing (already prompting) binding path.
+- **Node-arbitrated key epochs via the SDK** (new `lib/epochWiring.ts`,
+  wired in `lib/channelCrypto.ts`). Seed, removal rotation, adoption, heal
+  and resume all call `establishEpochKey` (`confirmMode: 'final'`) with every
+  dependency supplied: an author-verified own-slot fetch
+  (`makeOwnWrapFetcher`; wrap authors must be verified members — private
+  channels through `filterVerifiedMembers`), the verify-before-cover target
+  set, our own binding check, typed `publishChannelKeyEnvelope` publishes
+  built by `buildChannelEpochKeyEnvelope` (a fresh envelope per call), a
+  per-ACCOUNT `PendingEpochKeyStore`, `EscalationGate` and shared
+  `TokenBucket` (replaced, pending keys zeroed, on every account switch /
+  disconnect), the account guard after every await, `isFatalError` for
+  account changes, a 30 s timeout on every dependency, the local clock, and
+  `highestEpochSeen` from AUTHENTICATED evidence only (epochs of messages we
+  decrypted, keys we established or verified, commitments other nodes
+  reported — never a raw `key_epoch` field). One establishment per channel
+  runs at a time.
+- **The epoch number being established is persisted** (never the key; per
+  wallet scope, keyed by client network + channel, ≤ 200 channels) until a
+  terminal outcome. After a restart the next key activity on that channel
+  (open, send, kick event) resumes THAT epoch first, so a key our device
+  already won is finished with the same pair instead of forking. Resumed at
+  most once per epoch per session.
+- **Outcome handling.** `escalate`, `split` and `node_lagging` (recoverable)
+  rotate to the next / recovery epoch through the SDK's escalation gate
+  (once per channel per 10 min); `legacy` and `epochTooLow` pass the gate
+  first; at most 2 follow-ups per call. `node_lagging` unrecoverable here /
+  `epochTooHigh`, `unconfirmed_exhausted` and refused publishes surface as a
+  key issue in the chat; `needs_binding` requests an own enc-key re-bind.
+- **Split check against the user's other nodes** (`peerCommitments`): up to
+  3 other known nodes are asked for the epoch's commitment with
+  `Promise.allSettled` (8 s each, authenticated, `redirect: 'error'`; only
+  the user's known nodes, private / loopback hosts rejected). CROSS-CLIENT
+  PEER RULE (same in web, desktop and mobile): a 200 commitment is an answer;
+  403/404 ("node does not carry the channel / we are not a member there") is
+  skipped — neither answer nor failure; 401, network error, timeout and 5xx
+  are failures. `[]` when there are no peers or every queried peer said
+  403/404; any answer wins (failures ignored); the key stays unconfirmed
+  only when NO peer answered and at least one failed.
+- **Heal trigger.** A message at our CONFIRMED latest epoch (key with a
+  verified pair) that our key cannot decrypt rotates to a new epoch — gated
+  by the escalation gate (once per channel per 10 min), only for channels
+  that may rotate, never while an establishment runs.
+- **Evidence rule.** `highestEpochSeen` counts only messages decrypted under
+  a key with a VERIFIED `(key_ts, key_commitment)` pair, verified wraps, our
+  own confirmed establishments and peer commitments for the epoch asked
+  (`legacy` / `arbitrated` — a peer's `none` is not evidence). A key we hold
+  at an epoch makes `epochKnownToExist` true for that epoch only. Rotation
+  targets and "already rotated" use only keys with a verified pair, so a
+  hostile commitment-less wrap at a huge epoch (or such a key in an old vault
+  backup) can no longer push a rotation past what nodes accept and brick the
+  channel (regression test).
+- **Floor-driven rotations are coalesced** (node-supplied floors from
+  `channel_members_changed` / channel records): at most one per channel per
+  60 s, requests in the gap collapse into one deferred run at the highest
+  floor; with one establishment in flight plus ONE queued follow-up per
+  channel (a kick arriving during an adopt/seed is no longer dropped; the
+  follow-up is skipped if a confirmed verified key already covers it).
+- **Keys carry their arbitration pair.** The in-memory key cache stores
+  `(key_ts, key_commitment)` (plus confirmed / legacy state) with each key,
+  and a cover at an EXISTING epoch publishes with exactly that pair. Keys
+  without one (restored from the key vault, or fetched from our slot for
+  decryption) recover it from the node's commitment, checked locally
+  (`H(scope, epoch, key_ts, key) == key_commitment`); a key the node itself
+  served must in addition come from an author-verified wrap before it is used
+  to send or cover, and never takes the "old node / lagging node / legacy
+  epoch" fallbacks (a hostile home node could otherwise make us send under a
+  key it chose); a node-served key of a legacy epoch moves the channel to an
+  arbitrated epoch instead (gated). Keys restored from the key vault are
+  treated exactly like node-served ones (a backup may hold a key a node once
+  served): decrypt yes; send, cover, evidence and rotation base only after an
+  author-verified wrap.
+- **Shared channel keyring (sdk-js 0.68.0 `ChannelKeyring`).** The web
+  client's own key cache (`ChannelKeyCache` with its vault mapping, alternates
+  and early/provisional handling) is replaced by the SDK keyring that web,
+  desktop and mobile now share; `lib/channelKeyCore.ts` is a thin adapter
+  (`ChannelKeys`: keyring + backup signal + per-slot check state). Semantics:
+  - three checks kept apart: *pair-consistent* (the pair re-hashes to the key;
+    says nothing about who made it), *author-verified* (our own key or a wrap
+    verified by `verifyChannelKeyWrap`) and *final* (the node's final winner).
+    Only a key that is author-verified, pair-consistent and not provisional
+    (*trusted*) counts as evidence, rotation base, heal epoch or send key;
+  - a key served from our slot is held as `fetch` (with its pair) or `legacy`
+    (commitment-less), only for the epoch we asked for
+    (`acceptFetchedEnvelope`) and never above the node's highest epoch + 256
+    (`maxEpoch` on the put; the decrypt path reads the node's highest first
+    when this session has not); it becomes author-verified only by re-putting
+    the same bytes as `wrap` after our own slot's wrap of exactly that key and
+    `key_ts` verified — with `ownSlot` when the wrap's verified author is our
+    own wallet (our key, e.g. re-verified after a reload; never member-capped),
+    otherwise as another member's wrap under the same `maxEpoch` ceiling and
+    `final` only when the node reports that pair as the final winner;
+  - legacy (pre-arbitration) channels: the web client has NO signal the node
+    cannot forge that an epoch is pre-arbitration (no locally recorded
+    activation; `/health` and the commitment state are the node's own claim,
+    and pre-0.143.0 nodes are unsupported), so it never sends under a
+    node-served legacy key (`bestForSendLegacy` / `allowUnverified` are not
+    used). A legacy epoch is moved to an arbitrated one instead (gated, as
+    before);
+  - **sending uses only a trusted FINAL key**, the highest one up to the
+    node's highest epoch + 256 (`bestForSend({finalOnly, maxEpoch})`); the
+    early-use first key of a brand-new channel is used only while its
+    establishment runs, and is then finalised as our own key (kept and backed
+    up, sent under again only once final). Rotation base, "already rotated",
+    resume, heal and legacy-move targets use `latestVerified` with the same
+    bound — a malicious member's verified wrap at a huge epoch no longer moves
+    the channel;
+  - after a reload every restored key is a vault key: nothing is sent, and
+    the rotation base is 0, until the own-slot wrap re-verifies the key;
+  - every put carries the account-switch generation captured with the flow's
+    guard: a key that outlived its account is refused (`stale`); in addition
+    every wallet-scope change wipes the keyring and the coverage record
+    (defense in depth; disconnect already did);
+  - early use of a brand-new channel's first key requires a COMPLETE member
+    set (an incomplete member-proof pass never counts as "only member");
+  - never overwrite: a different key at an epoch is kept (decrypts, backed
+    up); a strictly better key promotes itself, ties keep the first seen; a
+    second final key from the SDK at a held final epoch is a conflict — both
+    kept, logged, gated heal. A 409 on a cover marks the key LOST in the
+    client's check state (the keyring never lowers a key) until a fresh
+    commitment check says it won;
+  - keys are copied in and out: the client compares bytes, wipes the copies
+    it gets (decrypt, cover, send — the message key once the message is
+    sealed), and `clear()` on disconnect zeroes the keyring's own copies.
+- **Key vault backup: union, never shrink, merged before every seal.** The
+  export is the keyring's union: every held protected key, every vault entry
+  it could not interpret, and node-served history (exported as `S:E#ns<n>`
+  within a quarter of the byte budget; backing them up does NOT protect them —
+  they stay sheddable, the node can serve them again), under the SDK's
+  collision-free names (`S:E`, `S:E#pri`, `S:E#alt5+`, `S:E#ovf<n>`; reads
+  `#alt1..`, `~n` and unknown names, the latter kept verbatim). TWO-STEP:
+  the record is prepared side-effect free (`prepareExport`) and committed
+  (`commitExport`, keys marked persisted) ONLY after the node accepted the
+  sealed vault — a failed or stale publish leaves every key as it was. The
+  "anything to back up?" check before the wallet is asked for the backup key
+  is a cheap count (`heldEpochCount` / `opaqueCount`), no export built. Before EVERY seal the remote vault is re-read,
+  opened and merged (`runPublish`): the vault is one last-write-wins record,
+  so sealing without it overwrote keys another device of the wallet added
+  after our restore. A remote that turned unreadable meanwhile blocks the
+  backup (banner: Retry / Replace). A 404 on that re-read for a wallet whose
+  vault this device has already seen (`keyVaultSeen`) is `missing` — the node
+  lacks a copy that exists elsewhere — and blocks the backup exactly like the
+  restore path does, instead of sealing over it (audit r100 B1; before this
+  fix the backup published and could overwrite that vault everywhere); a
+  first-ever backup (no marker) still publishes, an unknown marker waits.
+  Only the user-confirmed Replace of an unreadable or missing vault skips the
+  re-read. A failed re-read publishes nothing and is retried with backoff. A provisional key is held back until
+  finalised.
+- **Backup paused instead of a silent shrink.** When the keyring refuses to
+  export — `vault_too_large` (the keys that must be kept exceed the node's
+  vault budget) or `opaque_overflow` (more unknown entries than the SDK
+  keeps) — nothing is sealed or published and the key-vault banner says
+  "Message-key backup paused" with the reason. For `vault_too_large` the user
+  can "Free up space" — one level per click, least risky first, each a
+  `pruneUnverified` DRY RUN whose counts and size the confirm shows before
+  anything is removed: (1) node-served keys no author vouched for (the
+  default); (2) other members' non-final wraps, only in the ONE channel that
+  holds the most (a flood); (3) alternates restored from the backup, with a
+  warning showing how many may be the user's own outranked keys
+  (`ownAlternatesAtRisk`); (4) last resort, behind a second, stronger
+  confirm: restored primary-name keys (most likely the user's own history).
+  Every level keeps each channel's 16 newest epochs and never touches own,
+  final or provisional keys; pruned keys stay pruned for the session (not
+  re-imported), and the backup is retried. Replace is not offered for a
+  paused backup (it cannot help). i18n (7 languages):
+  `keyvault_too_large_body`, `keyvault_overflow_body`, `keyvault_prune`,
+  `keyvault_prune_confirm`, `keyvault_prune_members_confirm`,
+  `keyvault_prune_alternates_confirm`, `keyvault_prune_primaries_confirm`,
+  `keyvault_prune_primaries_confirm2`, `keyvault_prune_nothing`,
+  `keyvault_pruned`.
+- **"Re-keying…" state and key issues in the chat** (`channelRekeying`,
+  `channelKeyIssue`): a status banner while this account establishes or
+  adopts an epoch, else the last problem (node cannot take the key, own
+  device re-linking, members not agreed yet). `buildEncryptedChannelMsg`
+  returns `'rekeying'` alongside `'waiting'`.
+- **Own enc-key re-bind gating** (`encBindingPolicy.ts`, `deviceEnc.ts`). A
+  re-bind of our own unbound row never runs against a node older than
+  0.142.0 (`/health` version / `key_commitment_v1`; unknown = no), and is
+  backed off 1 h → 4 h → 24 h per (wallet, device, enc_pub), 1 h after a 429
+  (the node allows 10 DeviceEnc envelopes per wallet per hour). The epoch
+  protocol's `needs_binding` request is SINGLE-FLIGHT per wallet (channels in
+  parallel collapse into one attempt, then at most one per minute), every
+  publish it starts is node-gated and backed off, and it NEVER opens a wallet
+  prompt for an Extension / K5 account (the connect path prompts as before).
+- **Per-wallet persisted creator pin and seen removals**, keyed
+  `${network}:${channelId}` in the wallet scope. The creator returned by the
+  first verification is pinned (never overwritten) and passed as
+  `pinnedCreator` afterwards; a private channel this client creates pins its
+  own wallet at creation (only for an id in the private range). Seen removals
+  are stored one key per channel (≤ 256 newest entries, ≤ 24 KiB) with an LRU
+  over ≤ 200 channels, merged in (max per wallet), never replaced; drops are
+  logged. Both live in the wallet namespace: another account never sees them
+  and a disconnect wipes them.
+- Tests (keyring adoption): `channelKeyCore.test.ts` rewritten against the
+  REAL SDK keyring and real commitments (31: fallbacks never for node-served
+  / vault keys, wrap verification of exactly the held key, FINAL-only send,
+  early key held back / finalised / never clobbering, guard + generation,
+  hostile legacy key at epoch 100000 backed up + restored never evidence /
+  rotation base / send key, malicious-member key above the bound,
+  verified-over-legacy, alternates + conflict round trip, cached-before-
+  restore survives the backup, OLD-format vault import loses nothing, a
+  two-device seal/open round trip through `runPublish` / `runRestore` with
+  the real `sealKeyVault` / `openKeyVault` and the two-step export,
+  `vault_too_large` → paused, 409 lost mark, check state; `ownSlot` for our
+  own re-verified wraps, negative controls: a member wrap without `ownSlot` at
+  a full member cap is refused, a flood above node highest + 256 is refused,
+  a failed publish commits nothing; prune defaults + ladder order + the
+  flooded-channel scope); the old `ChannelKeyCache` tests are removed (the
+  SDK's unit + property tests cover the store). `keyVaultController.test.ts`
+  +8 (merge before seal incl. a negative control, unreadable before the seal, 404-after-seen → missing + controls, failed re-read retried
+  blocks and Replace skips the merge, paused / rethrown snapshot errors),
+  `keyVaultCore.test.ts` +2 (paused strings in 7 locales, banner wiring),
+  `coverWiring.test.ts` +1 and updated guards. Mutation runs on the
+  adoption: 14 of 14 and 11 of 11 (final API) mutants killed.
+- Tests (second round, audit r60; the `channelKeyCore.test.ts` part is
+  superseded by the adoption tests above): `channelKeyCore.test.ts` (9: node-served
+  keys never send through a fallback, wrap verification, unconfirmed keys
+  never sent, vault backup excludes early / unverified keys, guarded early
+  and established cache writes, evidence only after a decrypt, the
+  vault-laundering regression), `epochWiring.test.ts` +5 (peer rule incl.
+  all-404 confirms / 404 + one down unconfirmed / answer + one down confirms,
+  peer `none` not evidence, follow-up cap, queued follow-up, floor throttle),
+  `encBindingPolicy.test.ts` +4 (request path never prompts external
+  wallets, gated + backed off, single flight, revoke candidates of our device
+  only). Mutation run: 44 of 45 mutants killed; the survivor is equivalent
+  (the queued follow-up's `cleared` check duplicates the in-flight map reset).
+- Tests: `epochWiring.test.ts` (14 — the REAL SDK protocol against a local
+  fake arbitrating node with a fake clock: concurrent two-member establish,
+  account switch mid-establish publishes nothing for the departed account,
+  crash after own publish + restart resumes the persisted epoch with the same
+  pair, gated escalation, legacy follow-up, heal gate, split via a peer node,
+  peer-answer semantics, `node_lagging` from authenticated epochs, early use
+  only for our own first key, persisted-epoch storage, refused rival pair at
+  a final epoch; every guard checked by a negative-control mutant),
+  `privateCover.test.ts` (32), `encBindingPolicy.test.ts` (6, incl. node
+  version gate and backoff), `coverWiring.test.ts` (21 source-wiring guards,
+  incl. the audit mutants M13 finally-write guard, M17 fetch guard before
+  cache, M18 create-view pin guard), and private-range cases in
+  `channelEncryption.test.ts`. The old protocol's `epochEstablish.test.ts` is
+  removed with it.
+- i18n (all 7 languages): `device_link_sig_required`,
+  `chat_send_account_changed`, `channel_rekeying`, `channel_key_issue_node`,
+  `channel_key_issue_binding`, `channel_key_issue_agree`.
+
+### Removed
+
+- `lib/epochEstablish.ts` (and its tests) — the client-side
+  stagger/tie-break/escalate-once epoch protocol, including the
+  `ROTATE_STAGGER_*` constants. Under per-device first-write-wins it could
+  leave members on different keys for one epoch permanently; the node now
+  arbitrates and the SDK protocol replaces it.
+- Every commitment-less channel-scope key publish (`buildChannelKeyEnvelope`
+  without a pair + `publishKeyEnvelope`): l2-node 0.143.0 refuses them for new
+  epochs (`key_commitment_required`), which broke covering new members.
+
+### Changed
+
+- **Private-range ids are always private** (`PRIVATE_CHANNEL_ID_FLOOR`,
+  2^32). The node's channel type is honoured as "not private" only for a
+  positive safe id below the floor; any other id always verifies before
+  cover, is never sent in plaintext (`resolveIsEncrypted`) and is never
+  auto-joined. Rotation always verifies, whatever the caller passes.
+- **Rotation only where it can matter** (item C). `rotateChannelKey` is a
+  no-op unless the channel id is in the private range (≥ 2^32) or this
+  account holds a creator pin for it; the send-side floor is 0 for any other
+  channel. A node can no longer make members rotate a PUBLIC encrypted
+  channel by reporting a `key_epoch_floor`. A public channel whose latest
+  epoch predates arbitration is moved to a new (arbitrated) epoch by a member
+  that has no key and wants to send (any member may seed a public channel;
+  gated once per channel per 10 min).
+- **Creator pins (and seen removals, persisted epochs) are keyed by the
+  CLIENT-configured network** (`lib/clientNetwork.ts`), never by what a node
+  reports, and a node reporting a different network is not used for
+  private-channel covers or establishment (fail closed). The create view pins
+  synchronously under the client network behind the account guard.
+- Sending under an existing key now first confirms it is the node's winner
+  for its epoch (cached once final); a key that lost is dropped and the
+  winner adopted (the lost key stays an alternate), and a not yet final key
+  waits ("re-keying…"). See the l2-node ≥ 0.143.0 requirement above.
+- **UNIFIED CLIENT GUARD (nodeHighest + 256).** Every establish / rotate plan
+  (seed, rotation, legacy move, heal, follow-up) beyond the node's highest
+  known epoch + 256 is refused locally — nothing persisted or published —
+  and a node-supplied `key_epoch_floor` beyond that bound is never trusted
+  (a hostile floor of 100000 no longer makes members open an epoch honest
+  nodes refuse).
+- **Legacy moves target max(verified base, node highest, authenticated
+  highest) + 1** on the send and cover paths — never the raw cached epoch +
+  1 — and a persisted epoch is resumed unless a key with a VERIFIED pair
+  already covers it; an unverifiable latest key no longer blocks sending
+  when a FINAL key we established or verified at or above the floor exists.
+- **Floor-driven rotations** are reset on account switch: deferred runs are
+  cancelled, and one that still fires never rotates under the new account.
+- **Peer URL hardening** on top of `validateNodeUrl`: hostnames with a
+  trailing dot, IPv4 224.0.0.0/4 and above, IPv6 ::/96, ::ffff:0:0/96,
+  64:ff9b::/96 (NAT64), fec0::/10, fe80::/10, fc00::/7 and ff00::/8 are
+  rejected; the peer body is capped at 16 KB WHILE streaming; a peer answer
+  for another channel or epoch is a failure.
+- `coverChannelMembers`, `rotateChannelKey`, `ensureChannelKeyForSend` and
+  `buildEncryptedChannelMsg` take the channel type (`isPrivate`). ChatView
+  derives it only from a usable record for THIS channel (`privateHintFor`);
+  unknown types are looked up, and a type that stays unknown defers the cover
+  rather than guessing (keeping the throttle). The private-channel rotation
+  effect is gated on a usable record for the open channel.
+- **Cover cost.** Missing devices are computed first and only wallets that
+  still have an uncovered device are sent for verification. Private (or
+  unknown) channels are throttled to one pass per 60 s (public 10 s); a
+  member-join event triggers an immediate pass, bounded to one per 5 s per
+  channel. member-proofs calls run one at a time across channels (the node
+  allows one build in flight per wallet), and a pass whose proofs could not
+  all be fetched gets one delayed retry (20 s). The SDK already stops a
+  batch at the first failed (429/503) chunk.
+- **Device registration no longer falls back to a device-signed claim.**
+  l2-node 0.142.0 rejects it (401). When the wallet does not sign the device
+  claim, registration stops without a second prompt and the device banner
+  says, in the user's language, that the wallet must sign to link the device.
+  The "Provider not init yet" cold-reload skip is unchanged.
+
+### Security
+
+- **Own stale enc-key revocation only for rows that verify** for our wallet
+  AND our device_id (`verifyEncKeyBinding` → `bound`): a node listing a
+  foreign or unsigned row under our device_id can no longer make us revoke
+  another device's key. The account is re-checked before every revoke.
+- `solid-js` ^1.9.7 → ^1.9.17 (resolves 1.9.18) and the `seroval` /
+  `seroval-plugins` overrides `>=1.6.3` → `~1.6.11` (resolves 1.6.12):
+  GHSA-f86p-h4j2-7qgj (code injection through a typed array's constructor)
+  and GHSA-9wx9-5pv9-3349 (script injection through RegExp sources), both
+  fixed in seroval 1.6.11. seroval is solid's SSR serializer — a runtime
+  dependency but not reached by this client-rendered app's bundle. The
+  override now stays inside solid's own `~1.6` range; remove it once solid's
+  declared range excludes the vulnerable versions. `npm audit`: 0
+  vulnerabilities. Production build, dev-server dependency pre-bundling
+  (`vite optimize --force`) and the test suite verified.
+- Closes key-wrap forgery by a node on the web client: a node can no longer
+  get a private channel's key wrapped to a wallet it merely lists as a member,
+  to a device row it minted without the wallet's signature, or skip
+  verification by reporting a private-range channel as public.
+- **Account-switch safety on every key path.** Cover, establish, rotate,
+  send and decrypt capture wallet + signer + wallet scope + switch generation
+  before their first await and re-check after every await, when a queued
+  member-proofs call starts, immediately before each key-envelope publish (on
+  every retry), before caching a fetched or established key, before every
+  scoped-state write and before signing a message (with the captured signer).
+  ChatView posts through a client re-read after re-checking the account.
+- The exportable e2e trace carries counts and reasons only, never member
+  addresses. An unusable network name fails closed instead of silently
+  disabling pins and seen removals.
+- `npm audit fix` (no `--force`, lockfile only): `vite` 7.3.5 → 7.3.7
+  (GHSA-9jrq-w75r-8gcw, GHSA-rq7h-c2jc-7f22 and the bundled `launch-editor`
+  advisories GHSA-698v-4r3x-3vcv / GHSA-r825-w8mm-5pxw / GHSA-587h-7wmj-h5pm).
+  Dev-server/build tooling only, not in the shipped bundle. `npm audit`:
+  0 vulnerabilities. Production build and dev server (dependency
+  pre-bundling) both verified.
+- Honest limitations:
+  - **`maxEpoch` trust:** the node-highest + 256 ceiling comes from the home
+    node's own `highest` answer; a hostile home node can raise it by up to
+    256 per answer (bounded, never unbounded), so the ceiling limits a flood's
+    reach without making the node's epoch claims trustworthy.
+  - **Keyring adoption limits.** Older clients (web ≤ 0.84, desktop ≤ 1.84,
+    mobile ≤ 0.57) reading a backup this version wrote keep every value but
+    rename our aliases on their own backup (see sdk-js 0.68.0); an old mobile
+    client writes the first alias of an alias-only slot under the primary
+    name. After a reload nothing is sent until the own-slot wrap re-verifies
+    the key (one commitment + wrap read per channel); the first check per
+    channel is of its LATEST epoch, which re-verifies our own key there
+    (`ownSlot`) before older member wraps are looked at, but a member's
+    newer wrap is checked first when it is the latest. `vault_too_large` with
+    only own / verified keys cannot be pruned away: the backup stays paused
+    and is surfaced (no automatic shrink). The vault restore passes no
+    `maxEpoch` (the record spans all channels; the SDK takes one ceiling),
+    so restored member floods are not pre-classed `memberWraps`. Keys a
+    successful establishment ADOPTED from another member are held as
+    `establish` (SDK: author-verified via the wrap), i.e. as own keys. A node that cannot be read and was
+    never read in this session blocks sending ("waiting"); the heal trigger
+    needs the node's highest epoch read in this session. Sending now waits
+    for FINAL also on a lagging / unreadable node (the "own key on an old
+    node" fallback is gone; l2-node ≥ 0.143.0 is required anyway).
+  - Members whose devices never re-bind their enc key (pre-0.142.0 rows) do
+    not receive new private-channel keys until they reconnect (Extension/K5:
+    disconnect + connect; built-in wallets re-bind on the next load).
+  - Nodes before 0.142.0 answer `member-proofs` with 404: on such a node a
+    private channel's key is covered to nobody but ourselves until the node
+    is upgraded (fail closed by design).
+  - A node can still WITHHOLD evidence (a Kick/Ban, a revocation) — forgery
+    is closed, withholding only narrowed (seen removals carry what this
+    account has seen); `ChannelLeave` is not considered (protocol §8, W3).
+  - Legacy private channels with an id BELOW the floor still rely on the
+    node's channel type unless this account holds a pin for them.
+  - The web client keeps no copy of a channel's own `ChannelCreate`, so
+    `allowUnderivedCreator` is never set: members of pre-0.139 (underived)
+    private channels this account has no pin for fail closed.
+  - Pin-on-create trusts the channel id the create call returns (only within
+    the private range); the SDK does not yet return the derivation inputs.
+  - Re-keying waits for finality: after a removal, members cannot send in a
+    private channel for about 2 minutes (plus the publish time for large
+    channels); a member that was offline adopts the new epoch the next time
+    it touches the channel and waits the same way if the key is not final yet.
+  - Partition split (accepted, OPEN residual): node sync carries no key
+    envelopes, so a gossip partition longer than the 120 s finality horizon
+    during a concurrent rotation can leave the two sides on different keys
+    for that epoch. Mitigated, not prevented: the split check against up to 3
+    other known nodes, and the heal trigger (an undecryptable message at our
+    confirmed epoch rotates, at most once per channel per 10 min). With no
+    reachable peer node carrying the channel, only the heal trigger applies.
+  - Members can no longer send under a key their node served but that
+    cannot be author-verified — including every key of a legacy epoch they
+    received by a cover: such a channel is moved to an arbitrated epoch first
+    (one ~2 min re-key), and on a pre-0.143.0 node such members cannot send
+    in encrypted channels at all.
+  - A queued follow-up establishment answers its requester with the result
+    of the establishment that was RUNNING (a lower epoch); the follow-up's
+    own outcome lands in the cache / issue state only — the send path just
+    reports "re-keying…" and re-checks on the next attempt.
+  - Private channels created before l2-node 0.139.0 can have ids below 2^32:
+    they rotate only once this account holds a creator pin for them (set at
+    creation, or by the first verified cover pass); until then removals do
+    not re-key them from this client and a legacy key there waits.
+  - The heal trigger is also reachable by anyone who can post garbage
+    ciphertext at our epoch (a member): bounded by the gate to one rotation
+    per channel per 10 min per member.
+  - Keys of LEGACY (pre-0.143.0) epochs have no commitment pair: this client
+    never covers new members at such an epoch. On a private channel a missing
+    member triggers a rotation to a new arbitrated epoch instead (gated); on a
+    public channel the new member opens one when it first sends.
+  - A key fetched from our slot whose wrap does not verify (e.g. its author
+    cannot be verified as a member) is used to DECRYPT only, never to send
+    or cover; sending waits.
+  - The persisted epoch is resumed lazily (next open / send / kick event for
+    that channel), not at login for every channel.
+  - The client network is itself persisted from the first node reached at
+    boot (`kleverNetwork`); it only resists a node claiming ANOTHER network
+    later, not a hostile first node.
+  - No WebSocket wake-up (`channel_key_commitment`) is wired yet: the SDK
+    polls (≥ 1 s apart) while waiting for finality.
+  - Members whose only device mapping is a chain `delegateDevice` (no
+    dual-signed delegation envelope) cannot be verified and fail closed until
+    they register the device with a wallet signature.
+
 ## [0.84.0] - 2026-10-20
 
 Key-vault data-loss fixes (spec 01 §2.5, spec 05 §8.5). The E2E key vault is

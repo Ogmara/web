@@ -1,6 +1,6 @@
 {
   "name": "@ogmara/web",
-  "version": "0.84.0",
+  "version": "0.85.0",
   "private": true,
   "description": "Ogmara web application \u2014 decentralized chat and news PWA",
   "scripts": {
@@ -18,7 +18,7 @@
     "@ogmara/sdk": "file:../sdk-js",
     "@thisbeyond/solid-dnd": "^0.7.5",
     "i18next": "^25.2.0",
-    "solid-js": "^1.9.7"
+    "solid-js": "^1.9.17"
   },
   "devDependencies": {
     "typescript": "^5.8.3",
@@ -28,7 +28,7 @@
   "overrides": {
     "postcss": ">=8.5.10",
     "esbuild": ">=0.28.1",
-    "seroval": ">=1.6.3",
-    "seroval-plugins": ">=1.6.3"
+    "seroval": "~1.6.11",
+    "seroval-plugins": "~1.6.11"
   }
 }

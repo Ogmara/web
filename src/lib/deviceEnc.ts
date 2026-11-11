@@ -24,15 +24,21 @@ import {
   encPublicKeyHex,
   buildDeviceEncBinding,
   buildDeviceEncRevoke,
+  verifyEncKeyBinding,
   type WalletSignFn,
 } from '@ogmara/sdk';
+import {
+  bindingAction, nodeSupportsSignedBindings, afterRebind, parseRebindState,
+  rebindGate, staleRevocationCandidates, createSingleFlight,
+  type RebindState,
+} from './encBindingPolicy';
 import { encVaultGet, encVaultStoreAt, encSlotName, deviceVaultGetSigner } from './vault';
 import { getSetting, setSetting } from './settings';
 import { signMessage } from './klever';
 import { getActiveSigner } from './signerRef';
 import { getClient } from './api';
-import { getWalletScope } from './walletScope';
-import { e2elog, withRetry } from './e2eDebug';
+import { getSwitchGeneration, getWalletScope, scopedGet, scopedSet } from './walletScope';
+import { e2elog, withRetry, isRateLimit } from './e2eDebug';
 
 const bytesToHex = (b: Uint8Array): string =>
   Array.from(b, (x) => x.toString(16).padStart(2, '0')).join('');
@@ -140,7 +146,11 @@ export async function getOrCreateEncKeypair(): Promise<{ privateKey: Uint8Array;
 
 /**
  * Revoke any of MY OWN previously-published enc keys for `deviceId` whose
- * `enc_pub` differs from my current one. The node keys `device_enc_keys` by
+ * `enc_pub` differs from my current one — but ONLY rows whose wallet binding
+ * signature verifies for OUR wallet and OUR device_id (`verifyEncKeyBinding`
+ * → `bound`; the signed claim covers the device_id). A node can list any row
+ * under our device_id; revoking an unsigned or foreign one would let a hostile
+ * node make us retire ANOTHER device's key (web 0.85.0 rewire, item D). The node keys `device_enc_keys` by
  * `enc_pub` (not device_id), so a regenerated enc key would otherwise leave the
  * stale enc_pub *active* — and since `channel_keys` envelopes are keyed by
  * `device_id` (first-write-wins), a sender wrapping to BOTH enc_pubs of one
@@ -154,22 +164,28 @@ async function revokeStaleEncKeys(
   deviceId: string,
   currentEncPub: string,
   sign: WalletSignFn,
+  stillOurs: () => boolean,
 ): Promise<void> {
   try {
     const { keys } = await getClient().getEncKeys(wallet);
-    const did = deviceId.toLowerCase();
-    const cur = currentEncPub.toLowerCase();
-    const stale = keys.filter(
-      (k) => (k.device_id ?? '').toLowerCase() === did && (k.enc_pub ?? '').toLowerCase() !== cur,
-    );
     const network = await getClient().getNetwork();
+    if (!stillOurs()) return;
+    const candidates = staleRevocationCandidates(keys, deviceId, currentEncPub);
+    const stale: typeof candidates = [];
+    for (const k of candidates) {
+      if ((await verifyEncKeyBinding(k, wallet, network)).status === 'bound') stale.push(k);
+      else e2elog('stale enc_pub NOT revoked (binding does not verify for this device)', { deviceId });
+    }
+    if (!stillOurs()) return;
     for (const k of stale) {
+      if (!stillOurs()) return;
       const revoke = await buildDeviceEncRevoke({
         walletAddress: wallet,
         encPubHex: k.enc_pub,
         walletSign: sign,
         network,
       });
+      if (!stillOurs()) return; // the wallet signature may have taken a while
       await withRetry(() => getClient().publishEncKeyEnvelope(wallet, revoke), 'revoke stale enc-key');
       e2elog('revoked stale enc_pub', { deviceId, staleEncPub: k.enc_pub });
     }
@@ -185,8 +201,22 @@ async function revokeStaleEncKeys(
  * connect retries. On a key change, supersedes the old enc_pub (revoke) so the
  * directory holds exactly one active enc_pub per device.
  */
-export async function ensureDeviceEncBinding(walletAddress: string): Promise<void> {
+export async function ensureDeviceEncBinding(
+  walletAddress: string,
+  opts: { fromRebindRequest?: boolean } = {},
+): Promise<void> {
   if (!walletAddress) return;
+  const fromRequest = opts.fromRebindRequest === true;
+  // W1: the epoch protocol's re-bind request never opens a wallet prompt
+  // (it fires per send); the connect path prompts as before.
+  if (fromRequest && isExternalWallet()) {
+    e2elog('binding: re-bind request skipped for an external wallet (reconnect re-binds)');
+    return;
+  }
+  // Account-switch invariant: capture scope + switch generation FIRST and
+  // re-check after every await, before publishing, revoking or writing the marker.
+  const generation = getSwitchGeneration();
+  const stillOurs = () => getWalletScope() === walletAddress && getSwitchGeneration() === generation;
   const deviceId = currentDeviceId();
   if (!deviceId) return; // external wallet without a device signer yet — retry later
 
@@ -197,29 +227,78 @@ export async function ensureDeviceEncBinding(walletAddress: string): Promise<voi
   // the NEW account's enc_pub to the OLD account's wallet, and the revoke
   // below retires the old account's real key, making every envelope already
   // wrapped to it permanently undecryptable.
-  if (getWalletScope() !== walletAddress) return;
+  if (!stillOurs()) return;
   const marker = `v2:${walletAddress}:${kp.publicKeyHex}`;
+  const markerSet = getSetting('encKeyBound') === marker;
 
   // Registry-verified (not just the local marker): the marker only records what
   // WE last published — it can't see that the node's enc_pub for our device_id
-  // diverged from our current local enc_pub (the "can't decrypt" cause). Confirm
-  // the node actually has THIS device_id bound to our CURRENT enc_pub; only skip
-  // when the registry agrees AND the marker is set.
-  let registryOk = false;
+  // diverged from our current local enc_pub (the "can't decrypt" cause), nor
+  // that our row carries no valid wallet signature (pre-0.142.0 `unbound`, which
+  // private-channel cover now refuses — web 0.85.0). Confirm the node has THIS
+  // device_id bound to our CURRENT enc_pub WITH a verifying wallet signature.
+  let registryHasCurrentKey = false;
+  let registryBound = false;
+  let network: string;
   try {
+    network = await getClient().getNetwork();
+    if (!stillOurs()) return;
     const { keys } = await getClient().getEncKeys(walletAddress);
-    const mine = keys.find((k) => (k.device_id ?? '').toLowerCase() === deviceId.toLowerCase());
-    registryOk = !!mine && (mine.enc_pub ?? '').toLowerCase() === kp.publicKeyHex.toLowerCase();
+    if (!stillOurs()) return;
+    const mine = keys.find(
+      (k) => (k.device_id ?? '').toLowerCase() === deviceId.toLowerCase()
+        && (k.enc_pub ?? '').toLowerCase() === kp.publicKeyHex.toLowerCase(),
+    );
+    registryHasCurrentKey = !!mine;
+    if (mine) registryBound = (await verifyEncKeyBinding(mine, walletAddress, network)).status === 'bound';
+    if (!stillOurs()) return;
     e2elog('binding check', {
-      wallet: walletAddress, deviceId, localEncPub: kp.publicKeyHex,
-      registryEncPub: mine?.enc_pub ?? null, registryOk, markerSet: getSetting('encKeyBound') === marker,
+      deviceId, localEncPub: kp.publicKeyHex, registryHasCurrentKey, registryBound, markerSet,
     });
   } catch {
     // Registry unreachable (429/offline): fall back to the local marker so we
     // don't hammer the node; retry on the next login.
-    if (getSetting('encKeyBound') === marker) return;
+    if (markerSet) return;
+    network = await getClient().getNetwork();
+    if (!stillOurs()) return;
   }
-  if (registryOk && getSetting('encKeyBound') === marker) return;
+  const backoffId = `${deviceId.toLowerCase()}:${kp.publicKeyHex.toLowerCase()}`;
+  if (registryBound) clearRebindState(backoffId); // bound again: forget the backoff
+  const action = bindingAction({ registryHasCurrentKey, registryBound, markerSet, external: isExternalWallet() });
+  if (action === 'skip') return;
+  if (action === 'rebind-needs-prompt') {
+    e2elog('binding: own enc key is not wallet-bound; re-bind skipped (needs a wallet prompt) — reconnect re-binds', {
+      deviceId,
+    });
+    return;
+  }
+  // Gated publishes (`rebindGate`, W1): a RE-bind of our listed-but-unbound row,
+  // and EVERY publish started by the epoch protocol's re-bind request. Never
+  // against a node that cannot store signed bindings (< 0.142.0 — the row would
+  // stay `unbound` whatever we publish), never from the request path for an
+  // external wallet, and backed off 1 h -> 4 h -> 24 h per (wallet, device,
+  // enc_pub), 1 h after a 429 (DeviceEnc: 10/h per wallet).
+  const needsRebind = registryHasCurrentKey && !registryBound;
+  const gated = needsRebind || fromRequest;
+  if (gated) {
+    let health: { version?: unknown; features?: unknown } | null = null;
+    try {
+      health = await getClient().health();
+    } catch {
+      health = null;
+    }
+    if (!stillOurs()) return;
+    const state = readRebindState(backoffId);
+    const gate = rebindGate({
+      fromRequest, external: isExternalWallet(), needsRebind,
+      nodeSupports: nodeSupportsSignedBindings(health), state, now: Date.now(),
+    });
+    if (gate !== 'proceed') {
+      e2elog('binding: gated publish skipped', { deviceId, gate, attempts: state?.attempts, nextAt: state?.nextAt });
+      return;
+    }
+    e2elog('binding: (re-)binding own enc key', { deviceId, needsRebind, fromRequest });
+  }
 
   const sign = walletSignFn();
   const envelope = await buildDeviceEncBinding({
@@ -227,15 +306,89 @@ export async function ensureDeviceEncBinding(walletAddress: string): Promise<voi
     encPubHex: kp.publicKeyHex,
     deviceIdHex: deviceId,
     walletSign: sign,
-    network: await getClient().getNetwork(),
+    network,
   });
-  await withRetry(() => getClient().publishEncKeyEnvelope(walletAddress, envelope), 'publish binding');
+  if (!stillOurs()) return; // the wallet signature may have taken a while
+  try {
+    await withRetry(() => {
+      if (!stillOurs()) throw new Error('account changed before publishing the enc-key binding');
+      return getClient().publishEncKeyEnvelope(walletAddress, envelope);
+    }, 'publish binding');
+  } catch (e) {
+    if (gated && stillOurs()) {
+      writeRebindState(backoffId, afterRebind(readRebindState(backoffId), Date.now(), isRateLimit(e) ? 'rate_limited' : 'failed'));
+    }
+    throw e;
+  }
+  if (gated && stillOurs()) writeRebindState(backoffId, afterRebind(readRebindState(backoffId), Date.now(), 'published'));
   e2elog('published binding', { deviceId, encPub: kp.publicKeyHex });
   // Re-checked before the DESTRUCTIVE step: revocation is not reversible and
   // the publish above may itself have taken a while.
-  if (getWalletScope() !== walletAddress) return;
+  if (!stillOurs()) return;
   // Retire any stale enc_pub for this device AFTER the new key is registered, so
   // there is never a window with zero active keys for the device.
-  await revokeStaleEncKeys(walletAddress, deviceId, kp.publicKeyHex, sign);
+  await revokeStaleEncKeys(walletAddress, deviceId, kp.publicKeyHex, sign, stillOurs);
+  if (!stillOurs()) return;
   setSetting('encKeyBound', marker);
+}
+
+// --- Re-bind backoff state (per wallet scope; key = device:enc_pub) ------------------
+
+const REBIND_KEY = 'ogmara.encRebindBackoff';
+/** Rows kept (a device has one current enc_pub; old entries are dropped first). */
+const MAX_REBIND_ROWS = 16;
+
+function readRebindMap(): Record<string, RebindState> {
+  try {
+    const raw = scopedGet(REBIND_KEY);
+    const v = raw ? (JSON.parse(raw) as unknown) : null;
+    if (!v || typeof v !== 'object' || Array.isArray(v)) return {};
+    const out: Record<string, RebindState> = {};
+    for (const [k, st] of Object.entries(v as Record<string, unknown>)) {
+      const p = parseRebindState(st);
+      if (p) out[k] = p;
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function readRebindState(id: string): RebindState | null {
+  return readRebindMap()[id] ?? null;
+}
+
+function writeRebindState(id: string, st: RebindState): void {
+  const m = readRebindMap();
+  delete m[id];
+  const keys = Object.keys(m);
+  for (let i = 0; i <= keys.length - MAX_REBIND_ROWS; i++) delete m[keys[i]!];
+  m[id] = st;
+  scopedSet(REBIND_KEY, JSON.stringify(m));
+}
+
+function clearRebindState(id: string): void {
+  const m = readRebindMap();
+  if (!(id in m)) return;
+  delete m[id];
+  scopedSet(REBIND_KEY, JSON.stringify(m));
+}
+
+/** Re-bind requests: one in flight per wallet, and at most one per minute after it ended. */
+const REBIND_REQUEST_GAP_MS = 60_000;
+const rebindFlight = createSingleFlight<string>(REBIND_REQUEST_GAP_MS, Date.now);
+
+/**
+ * The epoch protocol found our own enc-key row not wallet-bound
+ * (`needs_binding`): run the binding check again for `walletAddress`.
+ * SINGLE-FLIGHT per wallet (several channels at once collapse into one
+ * attempt), never a wallet prompt for an external wallet, and every publish
+ * it starts goes through the node-version gate and the persisted backoff
+ * (`rebindGate`, W1). Only while that wallet is still the active scope.
+ */
+export function requestOwnRebind(walletAddress: string): void {
+  if (!walletAddress || getWalletScope() !== walletAddress) return;
+  rebindFlight(walletAddress, () => ensureDeviceEncBinding(walletAddress, { fromRebindRequest: true }).catch((e) => {
+    e2elog('binding: re-bind request failed', { err: (e as Error)?.message });
+  }));
 }

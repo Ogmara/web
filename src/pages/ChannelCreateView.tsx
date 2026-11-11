@@ -17,6 +17,9 @@ import { kleverAvailable, createChannelOnChain, getChannelIdFromTx } from '../li
 import { addJoinedChannel } from '../components/Sidebar';
 import { stillSameAccount } from '../lib/accountGuard';
 import { getWalletScope } from '../lib/walletScope';
+import { pinCreatorIfAbsent } from '../lib/privateCover';
+import { PRIVATE_CHANNEL_ID_FLOOR } from '../lib/privateInvite';
+import { clientNetwork } from '../lib/clientNetwork';
 
 export const ChannelCreateView: Component = () => {
   const [slug, setSlug] = createSignal('');
@@ -113,6 +116,22 @@ export const ChannelCreateView: Component = () => {
         return;
       }
       addJoinedChannel(resp.channel_id);
+      // W1: only pin for an id in the private range — the SDK does not yet hand
+      // back the derivation, so a node-echoed id outside it is not trusted.
+      if (isPrivate && me && Number.isSafeInteger(resp.channel_id)
+          && resp.channel_id >= PRIVATE_CHANNEL_ID_FLOOR) {
+        // Verify-before-cover root of trust (web 0.85.0, spec 05 §8.4 item 5):
+        // pin ourselves as this channel's creator from first contact, so a
+        // node can never later serve a different ChannelCreate for it.
+        // Keyed by the CLIENT-configured network (never the node's claim), and
+        // written synchronously right after the account guard.
+        // Best-effort — without it the derived create establishes the same pin.
+        try {
+          pinCreatorIfAbsent(clientNetwork(), resp.channel_id, me, (step) => {
+            if (!sameAccount()) throw new Error(`account changed during ${step}`);
+          });
+        } catch { /* account changed: nothing written for the other account */ }
+      }
       window.dispatchEvent(new Event('ogmara:channels-changed'));
       navigate(`/chat/${resp.channel_id}`);
     } catch (e: any) {

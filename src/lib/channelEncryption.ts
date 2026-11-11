@@ -13,6 +13,12 @@
  * has SUCCESSFULLY resolved (`state === 'ready'`) to a definite plaintext
  * signal, this returns `true`.
  */
+import { PRIVATE_CHANNEL_ID_FLOOR } from './privateInvite.ts';
+/** True unless `id` is a positive safe integer below the private floor (fail closed). */
+export function isPrivateRangeChannelId(id: number): boolean {
+  return !(Number.isSafeInteger(id) && id > 0 && id < PRIVATE_CHANNEL_ID_FLOOR);
+}
+
 export type ChannelInfoState = 'unresolved' | 'pending' | 'ready' | 'refreshing' | 'errored';
 
 export interface ChannelEncryptionFields {
@@ -24,7 +30,12 @@ export function resolveIsEncrypted(
   state: ChannelInfoState,
   channel: ChannelEncryptionFields | null | undefined,
   privateChannelType: number,
+  channelId?: number,
 ): boolean {
+  // A private-range id (>= PRIVATE_CHANNEL_ID_FLOOR, or not a clean public id)
+  // is NEVER plaintext, whatever the node says about type/encryption (web
+  // 0.85.0 audit B1): a node answering `channel_type: 0` for it is lying.
+  if (channelId !== undefined && isPrivateRangeChannelId(channelId)) return true;
   if (state !== 'ready') return true; // still loading / refreshing / errored -> fail closed
   if (!channel) return true; // resolved but no record (e.g. fetch returned null) -> fail closed
   return channel.encryption_enabled === true || channel.channel_type === privateChannelType;
@@ -70,7 +81,9 @@ export function shouldAutoJoinEncryptedChannel(
   channel: ChannelEncryptionFields | null | undefined,
   privateChannelType: number,
   restricted?: boolean | null,
+  channelId?: number,
 ): boolean {
+  if (channelId !== undefined && isPrivateRangeChannelId(channelId)) return false; // invite/join flow only
   if (!isChannelRecordUsable(state, channel, restricted)) return false;
   if (channel!.channel_type === privateChannelType) return false;
   return channel!.encryption_enabled === true;

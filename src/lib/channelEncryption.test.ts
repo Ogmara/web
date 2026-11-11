@@ -133,3 +133,26 @@ test('the reported bug: a private / not-yet-loaded / 404 channel is never auto-j
   // Resolved private channel.
   assert.equal(shouldAutoJoinEncryptedChannel('ready', { channel_type: PRIVATE, encryption_enabled: true }, PRIVATE), false);
 });
+
+// --- web 0.85.0 audit B1: a private-range id is never plaintext ---------------
+import { isPrivateRangeChannelId } from './channelEncryption.ts';
+import { PRIVATE_CHANNEL_ID_FLOOR } from './privateInvite.ts';
+
+test('B1: plaintext is refused for a private-range id whatever the node says', () => {
+  const PCH = PRIVATE_CHANNEL_ID_FLOOR + 1;
+  assert.equal(resolveIsEncrypted('ready', { channel_type: PUBLIC, encryption_enabled: false }, PRIVATE, PCH), true);
+  assert.equal(resolveIsEncrypted('ready', { channel_type: PUBLIC }, PRIVATE, PRIVATE_CHANNEL_ID_FLOOR), true);
+  assert.equal(resolveIsEncrypted('ready', { channel_type: PUBLIC }, PRIVATE, Number.NaN), true);
+  // Public-range ids keep the record-driven answer.
+  assert.equal(resolveIsEncrypted('ready', { channel_type: PUBLIC }, PRIVATE, 7), false);
+  assert.equal(isPrivateRangeChannelId(PRIVATE_CHANNEL_ID_FLOOR - 1), false);
+});
+
+test('B1: never auto-join a private-range id even if the record says public + encrypted', () => {
+  assert.equal(shouldAutoJoinEncryptedChannel(
+    'ready', { channel_type: PUBLIC, encryption_enabled: true }, PRIVATE, false, PRIVATE_CHANNEL_ID_FLOOR + 3,
+  ), false);
+  assert.equal(shouldAutoJoinEncryptedChannel(
+    'ready', { channel_type: PUBLIC, encryption_enabled: true }, PRIVATE, false, 7,
+  ), true);
+});

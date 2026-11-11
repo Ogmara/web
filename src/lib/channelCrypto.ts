@@ -6,238 +6,1031 @@
  *
  * Mirrors `dmCrypto.ts` but the key is a GROUP key (shared by all members, fetched
  * author-agnostically) instead of a per-sender DM key. Only the creator/mods
- * ESTABLISH an epoch; regular members fetch + decrypt + cover new joiners.
+ * SEED the first epoch; regular members fetch + decrypt + cover new joiners.
+ *
+ * Epochs are node-arbitrated (l2-node 0.143.0 `key_commitment_v1`): every new
+ * epoch is established or adopted through the SDK's `establishEpochKey`
+ * (wiring in `epochWiring.ts`), and every channel-scope wrap carries the key's
+ * `(key_ts, key_commitment)` pair — commitment-less envelopes are refused for
+ * new epochs (`key_commitment_required`). The cache stores that pair with each
+ * key, so a cover at an EXISTING epoch reuses exactly the same pair.
+ *
+ * Keys without a known pair (restored from the key vault, or fetched from our
+ * own slot for decryption) recover it from the node's commitment, verified
+ * locally (`H(scope, epoch, key_ts, key) == key_commitment`; a key fetched from
+ * the node itself must also come from an author-verified wrap). A key of a
+ * LEGACY (pre-arbitration) epoch has no pair and is never covered by this
+ * client: new members of such a channel get a key through a rotation to a new
+ * arbitrated epoch instead (rotate-when-needed, gated once per channel per
+ * 10 min).
+ *
+ * Sending waits for a FINAL key (~120 s after a rotation; the UI shows
+ * "re-keying…"). Only the very first key of a brand-new channel whose only
+ * member is us is used as soon as the node records it (user decision).
  */
+import { createSignal } from 'solid-js';
 import {
   computeChannelScope,
-  wrapConvKey,
   unwrapConvKey,
   randomConvKey,
   decryptDmContent,
-  buildChannelKeyEnvelope,
+  buildChannelEpochKeyEnvelope,
   buildEncryptedChannelMessage,
-  KeyScopeKind,
+  CHANNEL_TYPE_PRIVATE,
+  MemberProofCache,
+  filterVerifiedMembers,
+  verifyEncKeyBinding,
+  makeOwnWrapFetcher,
+  computeKeyCommitment,
+  keyCommitmentFromHex,
+  keyCommitmentsEqual,
+  encPublicKeyHex,
+  KeyCommitmentConflictError,
+  KeyEnvelopeRateLimitedError,
+  KeyEnvelopeRejectedError,
+  MAX_KEY_ENVELOPE_RETRY_MS,
+  OgmaraClient,
+  validateNodeUrl,
+  acceptFetchedEnvelope,
+  type ChannelKeyInfo,
+  type ChannelKeyExportToken,
+  type ChannelKeyPutOptions,
+  type ChannelKeyPutResult,
   type WrappedKey,
   type MediaDescriptor,
+  type KeyCommitmentInfo,
+  type EpochKeyTarget,
+  type VerifiedChannelKeyWrap,
 } from '@ogmara/sdk';
 import { decode } from '@msgpack/msgpack';
-import { getClient } from './api';
-import { getSigner } from './auth';
+import { getClient, getKnownNodes, getCurrentNodeUrl } from './api';
+import { getSigner, walletAddress } from './auth';
 import { e2elog, withRetry } from './e2eDebug';
 import {
   deviceCtx, toHex, fromHex, targetKey, toBytes,
   notifyKeyringChanged, requestVaultRestore,
   type DeviceCtx, type Target, type DmDisplay,
 } from './dmCrypto';
+import { getSwitchGeneration, getWalletScope, registerWalletSwitchReset } from './walletScope';
+import {
+  AccountChangedError, CoverDeferredError, captureAccount, coverAllowed, createSerialQueue,
+  establishHint, makeGuard, makeMemberVerifier, publishEach, resolveCoverTargets, getCreatorPin,
+  PRIVATE_COVER_THROTTLE_MS, PUBLIC_COVER_THROTTLE_MS,
+  type AccountNow, type CoverDeps, type CoverResolution, type Guard,
+} from './privateCover';
+import {
+  EpochSession, establishWithFollowUps, collectPeerCommitments, rotationAllowed as rotationRule,
+  readEstablishing, shouldHeal, withTimeout, CoalescingThrottle, FLOOR_ROTATION_GAP_MS,
+  AccountScopedThrottle, readBodyCapped, parsePeerCommitment, PEER_BODY_MAX_BYTES, planRotation, peerHostAllowed, DEP_TIMEOUT_MS, MAX_PEER_NODES, PEER_TIMEOUT_MS,
+  type ChannelKeyIssue, type EpochKey, type EpochIO, type EstablishResult,
+} from './epochWiring';
+import { clientNetwork } from './clientNetwork';
+import { requestOwnRebind } from './deviceEnc';
+import {
+  ChannelKeys, checkEntryCore, coverAllowedFor, cacheEarlyKey, cacheEstablishedKey, latestCandidate, isLegacyEpoch,
+  decryptAndNote, rotationBase, planLegacyMove, decideSend, bytesEq, wipeInfos, EPOCH_HEADROOM, nextPrunePlan, applyPrune,
+  earlyUseAlone,
+  type KeyCheck, type PruneLevel, type PrunePlan,
+} from './channelKeyCore';
 
-/** Channel group-key cache: `${channelScopeHex}:${epoch}` → 32-byte key. */
-const channelKeys = new Map<string, Uint8Array>();
+// --- Key store (shared sdk-js ChannelKeyring; client rules in channelKeyCore.ts) ----------
+
+/**
+ * Channel group keys: the shared `ChannelKeyring` (slots `${scopeHex}:${epoch}`,
+ * primary + alternates), bound to the account-switch generation — every put
+ * passes the generation captured BEFORE its network round trip, so a key that
+ * outlived its account is refused (`'stale'`) on top of the flow's guard. The
+ * vault backup is signalled when a key becomes exportable (a provisional
+ * early-use key only once finalised).
+ */
+const channelKeys = new ChannelKeys(notifyKeyringChanged, getSwitchGeneration);
 const ckey = (scopeHex: string, epoch: number) => `${scopeHex}:${epoch}`;
 
-/** Cache a channel epoch key and signal the vault layer to back it up (P3). */
-function cacheChannelKey(k: string, key: Uint8Array): void {
-  channelKeys.set(k, key);
-  notifyKeyringChanged();
+/** The switch generation each flow's guard was captured under (see {@link captureGuard}). */
+const guardGeneration = new WeakMap<Guard, number>();
+/** The generation `guard` was captured under (a guard of unknown origin gets -1: every put is refused as stale). */
+const genOf = (guard: Guard): number => guardGeneration.get(guard) ?? -1;
+
+/**
+ * Prepare the vault `chan` record — TWO-STEP export (`prepareExport`): the
+ * keyring's union, side-effect free. Pass the token to
+ * {@link commitChannelExport} ONLY after the sealed vault was published, so a
+ * failed publish leaves every key exactly as it was (still evictable).
+ * @throws ChannelKeyringError `vault_too_large` / `opaque_overflow` — the
+ *   backup is refused, never shrunk; keyVault.ts surfaces it as "backup paused".
+ */
+export function prepareChannelExport(): { chan: Record<string, Uint8Array>; token: ChannelKeyExportToken; generation: number } {
+  const generation = getSwitchGeneration();
+  const p = channelKeys.ring.prepareExport(generation);
+  return { chan: p.chan, token: p.commitToken, generation };
 }
-/** Snapshot channel epoch keys for the vault (`${scopeHex}:${epoch}` → key). */
-export function exportChannelKeysForVault(): Record<string, Uint8Array> {
-  const out: Record<string, Uint8Array> = {};
-  for (const [k, v] of channelKeys) out[k] = v;
-  return out;
+/** Mark a published export's keys persisted (no-op, logged, when it no longer applies: account switch / clear). */
+export function commitChannelExport(token: ChannelKeyExportToken, generation: number): void {
+  try {
+    channelKeys.ring.commitExport(token, generation);
+  } catch (e) {
+    e2elog('keyvault: channel export commit skipped', { err: (e as Error)?.message });
+  }
 }
-/** Merge vault-restored channel keys in; never clobber a key already cached. */
+/** No channel key and no kept unknown vault entry (cheap; no export built). */
+export function channelKeyringEmpty(): boolean {
+  return channelKeys.empty;
+}
+/** Dry run of the next prune level with something to remove, from `from` on (see `planPrune`). */
+export function planChannelKeyPrune(generation: number, from?: PruneLevel): PrunePlan | null {
+  return nextPrunePlan(channelKeys, generation, from);
+}
+/**
+ * Apply a USER-CONFIRMED prune plan (its dry run was shown) for the account
+ * it was confirmed for (`generation`: a mismatch throws
+ * `ChannelKeyringError('stale')`). Removed keys stay removed for the session
+ * (the SDK skips them on re-import).
+ */
+export function applyChannelKeyPrune(plan: PrunePlan, generation: number): number {
+  return applyPrune(channelKeys, plan, generation).removedCount;
+}
+/**
+ * Merge a vault `chan` record into the keyring (never clobbers a held key; a
+ * different key becomes an alternate; unknown names are kept verbatim). The
+ * vault holds keys only (no pair, no provenance): a restored key is `vault`,
+ * decrypt-only until our own slot's wrap re-verifies it (see `checkEntry`).
+ * No `maxEpoch` ceiling: the record spans every channel and the node's
+ * highest epoch is known per channel only (sdk-js takes one ceiling).
+ */
 export function importChannelKeysFromVault(rec: Record<string, Uint8Array>): number {
-  let added = 0;
-  for (const [k, v] of Object.entries(rec)) {
-    if (!channelKeys.has(k) && v instanceof Uint8Array && v.length === 32) {
-      channelKeys.set(k, v);
-      added++;
-    }
-  }
-  return added;
+  return channelKeys.importFromVault(rec, getSwitchGeneration());
 }
 
-/** Highest cached epoch for a channel scope, or null. */
-function cachedLatest(scopeHex: string): { key: Uint8Array; epoch: number } | null {
-  let best: { key: Uint8Array; epoch: number } | null = null;
-  for (const [k, v] of channelKeys) {
-    if (k.startsWith(`${scopeHex}:`)) {
-      const epoch = Number(k.slice(scopeHex.length + 1));
-      if (!best || epoch > best.epoch) best = { key: v, epoch };
-    }
-  }
-  return best;
+/**
+ * The node's highest epoch per channel as last read in THIS account session
+ * (reset on every switch / disconnect): the bound for evidence queries made
+ * where no fresh read is at hand (heal, resume, queued follow-ups).
+ */
+const nodeHighestSeen = new Map<number, number>();
+const MAX_NODE_HIGHEST_ENTRIES = 4096;
+function noteNodeHighest(channelId: number, epoch: number): void {
+  if (!Number.isSafeInteger(epoch) || epoch < 0) return;
+  if (nodeHighestSeen.size >= MAX_NODE_HIGHEST_ENTRIES && !nodeHighestSeen.has(channelId)) nodeHighestSeen.clear();
+  nodeHighestSeen.set(channelId, epoch);
+}
+/**
+ * `maxEpoch` for trusted-key queries (UNIFIED CLIENT GUARD): the node's
+ * highest epoch (last read this session, at least `atLeast`) + 256. Never
+ * unbounded: a malicious member can author a verified wrap at any epoch.
+ */
+function evidenceBound(channelId: number, atLeast = 0): number {
+  return Math.max(nodeHighestSeen.get(channelId) ?? 0, atLeast) + EPOCH_HEADROOM;
 }
 
-/** Per-channel in-flight establishment, so a double-send doesn't fork the key. */
-const establishing = new Map<number, Promise<{ key: Uint8Array; epoch: number }>>();
+/**
+ * Early-use keys whose establishment is still running (`${scopeHex}:${epoch}`
+ * → the key + pair). Only while a slot is listed may its PROVISIONAL key be
+ * sent under; when the establishment ends the key is finalised in the
+ * keyring as our own (backed up, kept) and later sends re-check it.
+ */
+const earlyLive = new Map<string, EpochKey>();
+
+/** Put a key into the keyring (rules: `ChannelKeyring.put`; backup signal: `ChannelKeys.put`). */
+function cacheChannelKey(scopeHex: string, epoch: number, key: Uint8Array, opts: ChannelKeyPutOptions): ChannelKeyPutResult {
+  return channelKeys.put(scopeHex, epoch, key, opts);
+}
+
+// --- Per-account state ----------------------------------------------------------------
+
+const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+
+/**
+ * Epoch-establishment state of the ACTIVE account (pending keys, escalation
+ * gate, token bucket, authenticated epochs, in-flight establishments).
+ * Replaced on every account switch / disconnect and captured per flow, so a
+ * flow that started under one account can never feed the next one.
+ */
+let session = new EpochSession(Date.now, sleep);
+/** Floor-driven rotation throttle of the ACTIVE account (reset on switch: E3/E4). */
+const floorThrottle = new AccountScopedThrottle(() => new CoalescingThrottle(Date.now, FLOOR_ROTATION_GAP_MS,
+  (fn, ms) => setTimeout(fn, ms), (h) => clearTimeout(h as ReturnType<typeof setTimeout>)));
+
 /** Which `(target, device)` we've wrapped the key to, per `${scopeHex}:${epoch}`. */
 const wrappedToDevices = new Map<string, Set<string>>();
-const lastCoverMs = new Map<number, number>();
-const COVER_THROTTLE_MS = 10_000;
+/** Last normal / urgent cover pass per channel (see `coverAllowed`). */
+const lastCover = new Map<number, { pass: number; urgent: number }>();
+/** One bounded delayed retry when a pass could not fetch every member's proofs. */
+const INCOMPLETE_RETRY_MS = 20_000;
+const retryTimers = new Map<number, ReturnType<typeof setTimeout>>();
+const retriedOnce = new Set<number>();
+
+/**
+ * Positive member-proof verdicts (SDK `MemberProofCache`), per account. REPLACED
+ * (not cleared) on every wallet-scope change and on disconnect, and captured per
+ * pass, so a pass that started under one account can never feed the next
+ * account's cache.
+ */
+let proofCache = new MemberProofCache();
+/** member-proofs calls run one at a time (node: 1 build in flight, 20/min per wallet). */
+const proofQueue = createSerialQueue();
+/** Persisted epochs already resumed in this session (`${channelId}:${epoch}`). */
+const resumed = new Set<string>();
+/** Authenticated clients for the other known nodes (peer commitment checks), per signer. */
+const peerClients = new Map<string, { signer: unknown; client: OgmaraClient }>();
+
+// "re-keying…" + key issues per channel, for the ACTIVE account (ChatView reads them).
+const [rekeyingSig, setRekeyingSig] = createSignal<ReadonlySet<number>>(new Set());
+const [issueSig, setIssueSig] = createSignal<ReadonlyMap<number, ChannelKeyIssue>>(new Map());
+
+/** True while this account establishes / adopts a key epoch for the channel. */
+export function channelRekeying(channelId: number): boolean {
+  return rekeyingSig().has(channelId);
+}
+/** The last key problem for the channel that the user should know about, or null. */
+export function channelKeyIssue(channelId: number): ChannelKeyIssue | null {
+  return issueSig().get(channelId) ?? null;
+}
+export type { ChannelKeyIssue };
+
+function setRekeying(s: EpochSession, channelId: number, on: boolean): void {
+  if (s !== session) return; // a flow of a previous account: its UI state is gone
+  setRekeyingSig((prev) => {
+    if (prev.has(channelId) === on) return prev;
+    const next = new Set(prev);
+    if (on) next.add(channelId);
+    else next.delete(channelId);
+    return next;
+  });
+}
+function setIssue(s: EpochSession, channelId: number, issue: ChannelKeyIssue | null): void {
+  if (s !== session) return;
+  setIssueSig((prev) => {
+    if ((prev.get(channelId) ?? null) === issue) return prev;
+    const next = new Map(prev);
+    if (issue) next.set(channelId, issue);
+    else next.delete(channelId);
+    return next;
+  });
+}
+
+function resetCoverState(): void {
+  proofCache = new MemberProofCache();
+  for (const t of retryTimers.values()) clearTimeout(t);
+  retryTimers.clear();
+  retriedOnce.clear();
+  lastCover.clear();
+  peerClients.clear();
+  resumed.clear();
+  // Zero every pending epoch key of the departing account; in-flight calls see
+  // `pending_lost` / fail their guard and publish nothing more.
+  session.clear();
+  session = new EpochSession(Date.now, sleep);
+  floorThrottle.reset();
+  nodeHighestSeen.clear();
+  for (const k of earlyLive.values()) k.key.fill(0);
+  earlyLive.clear();
+  setRekeyingSig(new Set<number>());
+  setIssueSig(new Map<number, ChannelKeyIssue>());
+}
+registerWalletSwitchReset(resetCoverState);
+/**
+ * Defense in depth: every wallet-scope change also wipes the keyring and the
+ * coverage record (disconnect already does). The keyring's generation check
+ * refuses a stale flow's puts anyway; this makes sure no key of the previous
+ * account is even held, decryptable or exported for the next one.
+ */
+function clearKeysOnSwitch(): void {
+  channelKeys.clear();
+  wrappedToDevices.clear();
+}
+registerWalletSwitchReset(clearKeysOnSwitch);
 
 export function clearChannelKeyCache(): void {
-  for (const v of channelKeys.values()) v.fill(0);
   channelKeys.clear();
-  establishing.clear();
   wrappedToDevices.clear();
-  lastCoverMs.clear();
+  resetCoverState();
+}
+
+/** The live account signals the cover/establish guard compares against. */
+const readAccountNow = (): AccountNow => ({
+  wallet: walletAddress(),
+  scope: getWalletScope(),
+  signer: getSigner(),
+  generation: getSwitchGeneration(),
+});
+
+/**
+ * Capture the active account BEFORE any await, and return a guard that throws
+ * `AccountChangedError` once it changes (wallet, scope, signer or switch
+ * generation). Null when no settled account is active.
+ */
+function captureGuard(): { wallet: string; guard: Guard } | null {
+  const captured = captureAccount(readAccountNow());
+  if (!captured) return null;
+  const guard = makeGuard(captured, readAccountNow);
+  guardGeneration.set(guard, captured.generation);
+  return { wallet: captured.wallet, guard };
+}
+
+/** Rotation is allowed only for a private-range id or a channel we hold a creator pin for (item C). */
+function rotationAllowed(channelId: number): boolean {
+  return rotationRule(channelId, getCreatorPin(clientNetwork(), channelId) !== undefined);
+}
+
+/** Channel type lookup for callers that could not say (fail closed: unknown → undefined). */
+async function fetchIsPrivate(channelId: number): Promise<boolean | undefined> {
+  try {
+    const resp = await getClient().getChannel(channelId);
+    const ch = resp?.channel;
+    if (!ch || (ch.channel_id !== undefined && ch.channel_id !== channelId)) return undefined;
+    return ch.channel_type === CHANNEL_TYPE_PRIVATE;
+  } catch {
+    return undefined;
+  }
 }
 
 const asBytes = (v: unknown): Uint8Array | null =>
   v instanceof Uint8Array ? v : Array.isArray(v) ? Uint8Array.from(v as number[]) : null;
 
+/** The verify-before-cover dependencies for one pass (real client, captured cache). */
+function coverDepsFor(self: string, guard: Guard, isDone?: (t: Target) => boolean): CoverDeps {
+  // Captured once: a switch replaces `proofCache`, and this pass must never write
+  // its verdicts into the next account's cache.
+  const cache = proofCache;
+  return {
+    self,
+    guard,
+    log: e2elog,
+    isDone,
+    resolveIsPrivate: fetchIsPrivate,
+    getNetwork: () => getClient().getNetwork(),
+    clientNetwork,
+    listMembers: async (id) => {
+      // Page through the full member set — a member we miss never gets the key and
+      // permanently sees "can't decrypt", so we must not silently truncate at one page.
+      const PAGE = 200;
+      const members: string[] = [];
+      for (let page = 1; page <= 50; page++) {
+        const resp = await withRetry(
+          () => getClient().getChannelMembers(id, { page, limit: PAGE }),
+          'fetch channel members',
+        );
+        guard('member page');
+        members.push(...resp.members.map((m) => m.address));
+        if (resp.members.length < PAGE) break;
+        if (page === 50) e2elog('channel targets: member pagination cap hit (>10k)', { channelId: id });
+      }
+      return members;
+    },
+    getEncKeys: async (address) =>
+      (await withRetry(() => getClient().getEncKeys(address), 'fetch enc keys')).keys,
+    // Serialized across channels; the account is re-checked when the queued call starts.
+    filterVerified: (id, wallets, options) => proofQueue(() => {
+      guard('member-proofs (queued)');
+      return filterVerifiedMembers(getClient(), id, wallets, cache, options);
+    }),
+    verifyBinding: verifyEncKeyBinding,
+  };
+}
+
 /**
- * Fetch every member's device enc keys and dedup to one wrap per `(member, device)`
- * keeping the newest enc_pub. Private channels are small groups (single page).
+ * The `(member, device)` set to wrap a channel key to (see `resolveCoverTargets`):
+ * PRIVATE channels only cover our own wallet plus members whose signed membership
+ * evidence verifies locally, and only bound enc keys (web 0.85.0, protocol §3.9.2).
+ *
+ * @param isPrivate the caller's view of the channel type; ignored (forced private)
+ *   for a private-range id. `undefined` → looked up; still unknown → deferred.
+ * @param guard the caller's account guard, captured before its first await.
+ * @param isDone devices already covered for the epoch — skipped before any verification.
  */
-async function getChannelTargets(channelId: number): Promise<Target[]> {
-  const client = getClient();
-  // Page through the full member set — a member we miss never gets the key and
-  // permanently sees "can't decrypt", so we must not silently truncate at one page.
-  const PAGE = 200;
-  const members: { address: string }[] = [];
-  for (let page = 1; page <= 50; page++) {
-    const resp = await withRetry(
-      () => client.getChannelMembers(channelId, { page, limit: PAGE }),
-      'fetch channel members',
-    );
-    members.push(...resp.members);
-    if (resp.members.length < PAGE) break;
-    if (page === 50) e2elog('channel targets: member pagination cap hit (>10k)', { channelId });
-  }
-  const raw: Target[] = [];
-  for (const m of members) {
-    let keys: { device_id: string; enc_pub: string; created_at?: number }[] = [];
-    try {
-      keys = (await withRetry(() => client.getEncKeys(m.address), 'fetch enc keys')).keys;
-    } catch {
-      // A member whose enc keys we can't fetch right now is covered on the next pass.
-      continue;
-    }
-    for (const k of keys) {
-      raw.push({ target: m.address, deviceId: k.device_id, encPub: k.enc_pub, createdAt: k.created_at ?? 0 });
-    }
-  }
-  const byDevice = new Map<string, Target>();
-  for (const t of raw) {
-    const prev = byDevice.get(targetKey(t));
-    if (!prev || t.createdAt > prev.createdAt) byDevice.set(targetKey(t), t);
-  }
-  return [...byDevice.values()];
+async function getChannelTargets(
+  channelId: number, isPrivate: boolean | undefined, self: string, guard: Guard,
+  isDone?: (t: Target) => boolean,
+): Promise<CoverResolution> {
+  return resolveCoverTargets(channelId, isPrivate, coverDepsFor(self, guard, isDone));
 }
 
 /** Fetch + unwrap MY wrapped channel key for `epoch` (latest if omitted). Author is
- *  the canonical empty string — channel keys are a group key, stored author-agnostic. */
-type FetchResult = { key: Uint8Array; epoch: number } | 'missing' | 'corrupt';
+ *  the canonical empty string — channel keys are a group key, stored author-agnostic.
+ *  `guard` (the caller's account guard) runs after the fetch, BEFORE the key is
+ *  cached: a key fetched for one account is never cached into another's session.
+ *  The key is NOT author-verified here (decryption only: `source: 'fetch'`, or
+ *  `'legacy'` for a commitment-less row); it is verified before it is ever used
+ *  to send or cover (`checkEntry`). An envelope labelled with another epoch
+ *  than the one asked for is refused (`acceptFetchedEnvelope`; for a "latest"
+ *  fetch, the epoch the node answered for). `'missing'` too when the keyring
+ *  refused it (an unprotected node-served key beyond its caps, or above
+ *  `maxEpoch` = the node's highest epoch + 256). */
+type FetchResult = { epoch: number } | 'missing' | 'corrupt';
 async function fetchChannelKey(
-  ctx: DeviceCtx, channelId: number, scope: Uint8Array, scopeHex: string, epoch?: number,
+  ctx: DeviceCtx, channelId: number, scope: Uint8Array, scopeHex: string, epoch: number | undefined,
+  guard: Guard, maxEpoch: number,
 ): Promise<FetchResult> {
   let resp;
   try {
     resp = await withRetry(() => getClient().getKeyEnvelope(scopeHex, ctx.deviceId, '', epoch), 'fetch channel key');
   } catch (e) {
+    guard('fetch channel key');
     e2elog('channel fetchKey: network → missing', { channelId, epoch, err: (e as Error)?.message });
     return 'missing';
   }
+  guard('fetch channel key');
   if (!resp.envelope) return 'missing';
   try {
     const env = resp.envelope;
     const wrapped: WrappedKey = { ephPub: fromHex(env.eph_pub), nonce: fromHex(env.nonce), wrapped: fromHex(env.wrapped) };
+    const requested = epoch ?? resp.epoch;
+    if (!acceptFetchedEnvelope(requested ?? -1, env.epoch)) return 'missing';
+    const ep = env.epoch;
+    if (ep < 1) return 'corrupt';
     const key = unwrapConvKey(wrapped, ctx.encPriv, scope); // salt = channel scope (matches wrap)
-    const ep = resp.epoch ?? env.epoch;
-    cacheChannelKey(ckey(scopeHex, ep), key);
-    return { key, epoch: ep };
+    let pair: { keyTs: number; commitment: Uint8Array } | undefined;
+    if (env.key_commitment != null || env.key_ts != null) {
+      const c = typeof env.key_commitment === 'string' ? keyCommitmentFromHex(env.key_commitment) : null;
+      if (!c || !Number.isSafeInteger(env.key_ts) || (env.key_ts as number) < 0) {
+        key.fill(0);
+        return 'corrupt';
+      }
+      pair = { keyTs: env.key_ts as number, commitment: c };
+    }
+    // A node-served pair is only PAIR-consistent (re-hashed by the keyring), never author-verified.
+    const r = cacheChannelKey(scopeHex, ep, key, pair
+      ? { source: 'fetch', pair, verified: true, maxEpoch, generation: genOf(guard) }
+      : { source: 'legacy', maxEpoch, generation: genOf(guard) });
+    key.fill(0);
+    if (r === 'invalid') return 'corrupt';
+    if (r === 'stale') return 'missing'; // the account changed: nothing was cached for it
+    if (r === 'refused' && !channelKeys.ring.holds(scopeHex, ep)) return 'missing';
+    return { epoch: ep };
   } catch (e) {
     e2elog('channel fetchKey: unwrap FAILED → corrupt', { channelId, epoch, err: (e as Error)?.message });
     return 'corrupt';
   }
 }
 
-/** Wrap `key` to each target's device and publish one envelope per device. */
-async function wrapKeyToMembers(
-  ctx: DeviceCtx, channelId: number, scope: Uint8Array, scopeHex: string,
-  key: Uint8Array, epoch: number, targets: Target[],
-): Promise<void> {
-  const client = getClient();
-  const covered = wrappedToDevices.get(ckey(scopeHex, epoch)) ?? new Set<string>();
-  for (const tg of targets) {
-    const wrapped: WrappedKey = wrapConvKey(key, fromHex(tg.encPub), scope);
-    const envelope = await buildChannelKeyEnvelope(ctx.signer!, {
-      keyScope: scope, scopeKind: KeyScopeKind.Channel, epoch,
-      target: tg.target, deviceId: tg.deviceId, channelId, wrapped,
-    });
-    await withRetry(() => client.publishKeyEnvelope(envelope), 'publish channel key');
-    covered.add(targetKey(tg));
-  }
-  wrappedToDevices.set(ckey(scopeHex, epoch), covered);
+/** Our own slot's wrap, author-verified (SDK `makeOwnWrapFetcher` → `verifyChannelKeyWrap`). */
+function ownWrapFetcher(
+  ctx: DeviceCtx, channelId: number, network: string, isVerifiedMember: (w: string) => Promise<boolean>,
+): (epoch: number) => Promise<VerifiedChannelKeyWrap | null> {
+  return makeOwnWrapFetcher(
+    // Re-read the client per call: a node switch resets it.
+    { getKeyEnvelope: (s, d, a, e, o) => getClient().getKeyEnvelope(s, d, a, e, o) },
+    { self: ctx.wallet, deviceId: ctx.deviceId, network, channelId, encPriv: ctx.encPriv, isVerifiedMember },
+    (reason) => e2elog('channel own wrap rejected', { channelId, reason }),
+  );
 }
 
-const bytesEq = (a: Uint8Array, b: Uint8Array): boolean =>
-  a.length === b.length && a.every((x, i) => x === b[i]);
-
-/** Establish epoch `epoch`: random key, wrap to all member devices, read-back-adopt
- *  the node's first-write-wins winner so everyone converges on one key. */
-async function establishChannelKey(
-  ctx: DeviceCtx, channelId: number, scope: Uint8Array, scopeHex: string, epoch: number,
-): Promise<{ key: Uint8Array; epoch: number }> {
-  const targets = await getChannelTargets(channelId);
-  const key = randomConvKey();
-  await wrapKeyToMembers(ctx, channelId, scope, scopeHex, key, epoch, targets);
-  cacheChannelKey(ckey(scopeHex, epoch), key);
-  // FWW read-back: adopt the node's stored key if ours lost a concurrent establish.
-  const confirmed = await fetchChannelKey(ctx, channelId, scope, scopeHex, epoch);
-  if (typeof confirmed !== 'string' && !bytesEq(confirmed.key, key)) {
-    // We lost the race: devices we wrapped OUR (orphaned) key to must be re-wrapped
-    // with the adopted key. Drop the covered-set so coverChannelMembers re-covers
-    // them with the winning key instead of skipping them as "already done".
-    wrappedToDevices.delete(ckey(scopeHex, epoch));
-    e2elog('channel establish: adopted node FWW key, cleared cover set', { channelId, epoch });
-    void coverChannelMembers(channelId);
-    return { key: confirmed.key, epoch };
+/** The node network, required to equal the client-configured one (else null: fail closed). */
+async function checkedNodeNetwork(guard: Guard): Promise<string | null> {
+  let network: string;
+  try {
+    network = await getClient().getNetwork();
+  } catch {
+    guard('network');
+    return null;
   }
-  e2elog('channel establish: published', { channelId, epoch, devices: targets.length });
-  return { key, epoch };
+  guard('network');
+  if (network !== clientNetwork()) {
+    e2elog('channel key: node network differs from the client network — skipped');
+    return null;
+  }
+  return network;
+}
+
+/**
+ * Check the slot's primary key against the node's commitment for its epoch
+ * (rules: `checkEntryCore`). A node-served or vault-restored key needs an
+ * author-verified wrap of our own slot AND the node's winner (then it is
+ * re-put as `wrap`); it never takes the "old node / lagging / legacy"
+ * fallbacks (W2). Results for a not-yet-final key are reused for
+ * `CHECK_TTL_MS` (client check state, bound to the key's bytes).
+ */
+async function checkEntry(
+  ctx: DeviceCtx, channelId: number, scope: Uint8Array, scopeHex: string, epoch: number,
+  hint: boolean | undefined, guard: Guard, maxEpoch: number,
+): Promise<KeyCheck> {
+  const p = channelKeys.primary(scopeHex, epoch);
+  if (!p) return 'unverified';
+  try {
+    if (!(p.trusted && p.final)) {
+      const hit = channelKeys.checks.cached(scopeHex, epoch, p.key, Date.now());
+      if (hit) return hit;
+    }
+    const s = session;
+    const result = await checkEntryCore(channelKeys, scopeHex, scope, epoch, {
+      getCommitment: (e) => withTimeout(getClient().getKeyCommitment(channelId, e), DEP_TIMEOUT_MS, 'key commitment'),
+      verifyOwnWrap: async (e) => {
+        const network = await checkedNodeNetwork(guard);
+        if (!network) return null;
+        const verifier = makeMemberVerifier(channelId, hint, coverDepsFor(ctx.wallet, guard));
+        return withTimeout(ownWrapFetcher(ctx, channelId, network, verifier)(e), DEP_TIMEOUT_MS, 'own wrap');
+      },
+      noteAuth: (e) => s.noteAuthEpoch(channelId, e),
+      self: ctx.wallet,
+      maxEpoch,
+    }, guard, genOf(guard));
+    guard('key check');
+    channelKeys.checks.record(scopeHex, epoch, p.key, Date.now(), result);
+    return result;
+  } finally {
+    p.key.fill(0);
+  }
+}
+
+/** Thrown inside a cover pass when the node says our key is not the epoch's winner. */
+class CoverConflictError extends Error {
+  constructor() {
+    super('cached key is not the epoch winner (409)');
+    this.name = 'CoverConflictError';
+  }
+}
+
+/** Publish one cover envelope: 429 waits `retry_after_ms` (≤ one window) and retries the SAME bytes. */
+async function publishCover(envelope: Uint8Array, guard: Guard): Promise<'covered' | 'rejected'> {
+  for (let attempt = 0; ; attempt++) {
+    guard('publish channel key');
+    try {
+      await withTimeout(getClient().publishChannelKeyEnvelope(envelope), DEP_TIMEOUT_MS, 'publish channel key');
+      return 'covered';
+    } catch (e) {
+      guard('publish channel key');
+      if (e instanceof KeyEnvelopeRateLimitedError && attempt < 3) {
+        await sleep(Math.min(Math.max(e.retryAfterMs, 1), MAX_KEY_ENVELOPE_RETRY_MS));
+        continue;
+      }
+      if (e instanceof KeyCommitmentConflictError) throw new CoverConflictError();
+      if (e instanceof KeyEnvelopeRejectedError) {
+        e2elog('channel cover: target rejected by the node (skipped)', { code: e.code.slice(0, 64) });
+        return 'rejected';
+      }
+      throw e; // transient / repeated 429: the next pass retries
+    }
+  }
+}
+
+/**
+ * Cover new member devices at an EXISTING epoch with the SAME `(key_ts,
+ * key_commitment)` pair the key was established with (strict policy: the SDK
+ * builder computes the commitment from the key). Guarded at every step.
+ */
+async function wrapKeyToMembers(
+  ctx: DeviceCtx, channelId: number, scopeHex: string,
+  entry: ChannelKeyInfo, epoch: number, targets: Target[], guard: Guard,
+): Promise<void> {
+  const meta = entry.pair;
+  if (!meta) return;
+  const s = session;
+  const covered = wrappedToDevices.get(ckey(scopeHex, epoch)) ?? new Set<string>();
+  try {
+    await publishEach(
+      targets,
+      guard,
+      async (tg) => {
+        await s.bucket.take();
+        guard('cover rate bucket');
+        return buildChannelEpochKeyEnvelope(ctx.signer!, {
+          channelId, epoch, key: entry.key, keyTs: meta.keyTs,
+          target: tg.target, deviceId: tg.deviceId, encPub: fromHex(tg.encPub),
+        });
+      },
+      async (envelope) => {
+        // A permanently rejected target counts as done for this epoch (retrying
+        // the same envelope cannot help); anything else propagates.
+        await publishCover(envelope, guard);
+      },
+      (tg) => covered.add(targetKey(tg)),
+    );
+  } catch (e) {
+    if (e instanceof CoverConflictError) {
+      // Our key lost this epoch: never cover or send with it again until a
+      // fresh check says otherwise; the next send or cover re-checks and adopts
+      // the winner. The keyring never lowers a key, so "lost" is client state.
+      let same = true;
+      try { guard('cover conflict'); } catch { same = false; }
+      if (same) channelKeys.checks.markLost(scopeHex, epoch, entry.key);
+    }
+    throw e;
+  } finally {
+    // Record what WAS published even when a later target failed — unless the
+    // account changed, in which case nothing is written for the new account.
+    let same = true;
+    try { guard('record coverage'); } catch { same = false; }
+    if (same) wrappedToDevices.set(ckey(scopeHex, epoch), covered);
+  }
+}
+
+// --- Epoch establishment (SDK protocol) --------------------------------------------------
+
+/**
+ * Readers for up to {@link MAX_PEER_NODES} OTHER nodes (PEER URL RULE): only
+ * the user's known nodes, validated with `validateNodeUrl` WITHOUT private
+ * hosts (loopback / RFC1918 / link-local / .local literals are rejected), the
+ * current node excluded, and the commitment read with `redirect: 'error'` —
+ * a peer can never bounce the authenticated request elsewhere. Non-2xx throws
+ * `API error (NNN)` so `collectPeerCommitments` applies the peer rule.
+ */
+function peerReaders(ctx: DeviceCtx, channelId: number): Array<(epoch: number) => Promise<KeyCommitmentInfo>> {
+  const signer = ctx.signer;
+  if (!signer) return [];
+  const norm = (u: string) => u.replace(/\/+$/, '').toLowerCase();
+  const current = norm(getCurrentNodeUrl() || '');
+  const urls: string[] = [];
+  for (const raw of getKnownNodes()) {
+    const u = typeof raw === 'string' ? validateNodeUrl(raw) : null;
+    if (!u || !peerHostAllowed(u) || norm(u) === current || urls.some((x) => norm(x) === norm(u))) continue;
+    urls.push(u.replace(/\/+$/, ''));
+    if (urls.length >= MAX_PEER_NODES) break;
+  }
+  return urls.map((u) => {
+    let pc = peerClients.get(u);
+    if (!pc || pc.signer !== signer) {
+      pc = { signer, client: new OgmaraClient({ nodeUrl: u, timeout: PEER_TIMEOUT_MS }).withSigner(signer) };
+      peerClients.set(u, pc);
+    }
+    const client = pc.client;
+    return async (epoch: number) => {
+      const path = `/api/v1/channels/${channelId}/key-commitment`;
+      const headers = await client.authHeaders('GET', path);
+      const resp = await fetch(`${u}${path}?epoch=${epoch}`, {
+        headers: { ...headers }, redirect: 'error', cache: 'no-store',
+        signal: AbortSignal.timeout(PEER_TIMEOUT_MS),
+      });
+      if (!resp.ok) {
+        await resp.body?.cancel().catch(() => undefined);
+        throw new Error(`API error (${resp.status}): peer key commitment`);
+      }
+      return parsePeerCommitment(await readBodyCapped(resp.body, PEER_BODY_MAX_BYTES), channelId, epoch);
+    };
+  });
+}
+
+/** The SDK protocol's I/O for one establishment, bound to the real client. */
+function makeIO(
+  ctx: DeviceCtx, channelId: number, scopeHex: string, hint: boolean | undefined, guard: Guard, network: string,
+): EpochIO {
+  const verifier = makeMemberVerifier(channelId, hint, coverDepsFor(ctx.wallet, guard));
+  const encPubHex = encPublicKeyHex(ctx.encPriv).toLowerCase();
+  const myDevice = ctx.deviceId.toLowerCase();
+  return {
+    getCommitment: (e) => getClient().getKeyCommitment(channelId, e),
+    fetchOwnWrap: ownWrapFetcher(ctx, channelId, network, verifier),
+    isSelfBound: async () => {
+      const { keys } = await getClient().getEncKeys(ctx.wallet);
+      guard('own binding');
+      const row = keys.find((k) => (k.device_id ?? '').toLowerCase() === myDevice
+        && (k.enc_pub ?? '').toLowerCase() === encPubHex);
+      return !!row && (await verifyEncKeyBinding(row, ctx.wallet, network)).status === 'bound';
+    },
+    listTargets: async () => {
+      const { targets, incomplete } = await getChannelTargets(channelId, hint, ctx.wallet, guard);
+      if (incomplete) scheduleIncompleteRetry(channelId, hint);
+      const out: EpochKeyTarget[] = [];
+      for (const t of targets) {
+        if (!/^[0-9a-fA-F]{64}$/.test(t.encPub)) continue;
+        out.push({ target: t.target, deviceId: t.deviceId.toLowerCase(), encPub: fromHex(t.encPub) });
+      }
+      return out;
+    },
+    // A NEW envelope (fresh timestamp → new msg_id) on every call, per the SDK contract.
+    publish: async (tg, key, keyTs, epoch) => {
+      guard('wrap');
+      const bytes = await buildChannelEpochKeyEnvelope(ctx.signer!, {
+        channelId, epoch, key, keyTs, target: tg.target, deviceId: tg.deviceId, encPub: tg.encPub,
+      });
+      guard('publish channel key');
+      const r = await getClient().publishChannelKeyEnvelope(bytes);
+      guard('publish channel key');
+      if (r.status !== 'duplicate') {
+        const k = ckey(scopeHex, epoch);
+        const set = wrappedToDevices.get(k) ?? new Set<string>();
+        set.add(`${tg.target}:${tg.deviceId}`);
+        wrappedToDevices.set(k, set);
+      }
+      return r;
+    },
+    peerCommitments: (e) => collectPeerCommitments(e, peerReaders(ctx, channelId), e2elog),
+    newKey: randomConvKey,
+    log: e2elog,
+  };
+}
+
+interface EstablishOpts {
+  hint: boolean | undefined;
+  purpose: 'seed' | 'rotate' | 'heal' | 'adopt';
+  /** Another source references this epoch (SDK `epochKnownToExist`). */
+  knownToExist: boolean;
+  /** EARLY USE: only for the first key of a brand-new channel with no other member. */
+  onEarlyKey?: (k: EpochKey) => void;
+}
+
+/**
+ * Start (or join) THE in-flight establishment for a channel: `establishEpochKey`
+ * with follow-up rotations (bounded by the escalation gate), then cache the
+ * key with its pair, surface issues and kick a cover pass. Never throws;
+ * resolves null when the account changed or the network did not match.
+ *
+ * A request for a HIGHER epoch while one runs (a kick during an adopt/seed,
+ * N3) is queued as ONE follow-up (`EpochSession.run`); when it starts it is
+ * skipped if a confirmed key with a verified pair at or above it exists by then.
+ */
+function establishOnce(
+  ctx: DeviceCtx, guard: Guard, channelId: number, epoch: number, opts: EstablishOpts,
+): Promise<EstablishResult | null> {
+  const s = session;
+  return s.run(channelId, epoch, async (ep) => {
+    const scope = computeChannelScope(channelId);
+    const scopeHex = toHex(scope);
+    // Still needed? (a queued follow-up may have been overtaken)
+    if (opts.purpose !== 'adopt' && rotationBase(channelKeys, scopeHex, true, evidenceBound(channelId, ep)) >= ep) return null;
+    /** Early-use slots this run made live (finalised in `finally`). */
+    const myEarly: string[] = [];
+    setRekeying(s, channelId, true);
+    setIssue(s, channelId, null);
+    try {
+      const network = await checkedNodeNetwork(guard);
+      if (!network) return null;
+      const signer = ctx.signer;
+      if (!signer) return null;
+      const io = makeIO(ctx, channelId, scopeHex, opts.hint, guard, network);
+      // Public channels never rotate; a public SEED may still follow up into the
+      // next epoch (any member may seed a public channel).
+      const allowRotate = rotationAllowed(channelId) || opts.purpose === 'seed';
+      const r = await establishWithFollowUps({
+        session: s, io, guard, channelId, epoch: ep,
+        self: {
+          wallet: ctx.wallet,
+          deviceId: ctx.deviceId.toLowerCase(),
+          signingAddress: signer.signingAddress,
+          encPub: fromHex(encPublicKeyHex(ctx.encPriv)),
+        },
+        network: clientNetwork(),
+        // A key we HOLD at this epoch proves it exists (for THIS epoch only).
+        epochKnownToExist: opts.knownToExist || channelKeys.ring.holds(scopeHex, ep),
+        onEarlyKey: opts.onEarlyKey
+          ? (k) => {
+            const key = cacheEarlyKey(channelKeys, scopeHex, k, guard, genOf(guard));
+            if (key) {
+              const slot = ckey(scopeHex, k.epoch);
+              earlyLive.get(slot)?.key.fill(0);
+              earlyLive.set(slot, { epoch: k.epoch, key: key.slice(), keyTs: k.keyTs, keyCommitment: k.keyCommitment.slice() });
+              myEarly.push(slot);
+              opts.onEarlyKey!({ ...k, key });
+            }
+          }
+          : undefined,
+      }, allowRotate);
+      if (r.kind === 'key') {
+        const stored = cacheEstablishedKey(channelKeys, scopeHex, r.key, r.confirmed, guard, genOf(guard));
+        if (stored === 'invalid' || stored === 'stale') {
+          e2elog('channel epoch: established key not stored', { channelId, epoch: r.key.epoch, result: stored });
+        }
+        if (stored === 'conflict') {
+          // A DIFFERENT final verified key is already held at this epoch: both are
+          // kept (decryptable + backed up); rotate away from the split epoch, gated.
+          e2elog('channel epoch: different key already held at this epoch (kept both)', { channelId, epoch: r.key.epoch });
+          if (rotationAllowed(channelId) && s.gate.tryEscalate(channelId)) {
+            void establishOnce(ctx, guard, channelId, r.key.epoch + 1, { hint: true, purpose: 'heal', knownToExist: false });
+          }
+        }
+        if (r.adopted) {
+          // We don't know which devices hold the adopted key; let a cover pass wrap
+          // it to any device still uncovered (covered ones answer already_present).
+          wrappedToDevices.delete(ckey(scopeHex, r.key.epoch));
+          void coverChannelMembers(channelId, opts.hint, { urgent: true });
+        } else if (r.uncovered > 0) {
+          void coverChannelMembers(channelId, opts.hint, { urgent: true });
+        }
+      } else if (r.kind === 'issue') {
+        guard('establish result');
+        setIssue(s, channelId, r.issue);
+        e2elog('channel epoch: issue', { channelId, epoch: ep, issue: r.issue, reason: r.reason });
+        if (r.issue === 'binding') requestOwnRebind(ctx.wallet);
+      } else {
+        guard('establish result');
+        e2elog('channel epoch: not decided yet', { channelId, epoch: ep, result: r.kind, reason: 'reason' in r ? r.reason : '' });
+      }
+      return r;
+    } catch (e) {
+      if (!(e instanceof AccountChangedError)) {
+        e2elog('channel epoch: establishment failed', { channelId, epoch: ep, err: (e as Error)?.message });
+      }
+      return null;
+    } finally {
+      // The early-use window ends with the establishment: later sends re-check
+      // the key (FINAL only). A key that is still provisional is finalised as
+      // OUR OWN key (trusted, not final) so it is kept and backed up — messages
+      // were sent under it — and a winner that differs outranks it once final.
+      // After an account change the put is refused ('stale') and nothing moves.
+      for (const slot of myEarly) {
+        const k = earlyLive.get(slot);
+        if (!k) continue; // cleared by an account switch
+        earlyLive.delete(slot);
+        const held = channelKeys.ring.entriesAt(scopeHex, k.epoch);
+        if (held.some((x) => x.provisional && bytesEq(x.key, k.key))) {
+          channelKeys.put(scopeHex, k.epoch, k.key, {
+            source: 'establish', verified: true, provisional: false,
+            pair: { keyTs: k.keyTs, commitment: k.keyCommitment }, generation: genOf(guard),
+          });
+        }
+        wipeInfos(held);
+        k.key.fill(0);
+      }
+      setRekeying(s, channelId, false);
+    }
+  });
+}
+
+/**
+ * Capture the account, then load the device context, and confirm the context
+ * belongs to the captured account (deviceCtx itself awaits).
+ */
+async function guardedCtx(): Promise<{ ctx: DeviceCtx; guard: Guard } | null> {
+  const cap = captureGuard();
+  if (!cap) return null;
+  const ctx = await deviceCtx();
+  if (!ctx || ctx.wallet !== cap.wallet) return null;
+  try {
+    cap.guard('device context');
+  } catch {
+    return null;
+  }
+  return { ctx, guard: cap.guard };
+}
+
+/**
+ * Resume an epoch this account was establishing when it last stopped (the
+ * persisted epoch number, never the key): the SDK finds a winner our device
+ * signed in our own slot and finishes covering with it. No-op when we already
+ * hold a key at or above it, or an establishment is running.
+ */
+function resumePersisted(
+  ctx: DeviceCtx, guard: Guard, channelId: number, scopeHex: string, hint: boolean | undefined,
+): boolean {
+  const persisted = readEstablishing(clientNetwork(), channelId);
+  if (persisted === undefined || session.busy(channelId)) return false;
+  // Trusted epochs only: a raw held key (hostile / laundered) at or above the
+  // persisted epoch must not cancel the resume.
+  if (rotationBase(channelKeys, scopeHex, false, evidenceBound(channelId, persisted)) >= persisted) return false;
+  // Once per (channel, epoch) per session: a resume that cannot finish here
+  // (node down, gated) must not keep every send in "re-keying"; the epoch
+  // stays persisted for the next start.
+  const rk = `${channelId}:${persisted}`;
+  if (resumed.has(rk)) return false;
+  if (resumed.size >= 1024) resumed.clear();
+  resumed.add(rk);
+  const rotate = rotationAllowed(channelId);
+  e2elog('channel epoch: resuming persisted epoch', { channelId, epoch: persisted });
+  void establishOnce(ctx, guard, channelId, persisted, {
+    hint: rotate ? true : establishHint('seed', channelId, hint),
+    purpose: rotate ? 'rotate' : 'seed',
+    knownToExist: false,
+  });
+  return true;
+}
+
+/** One delayed retry after a pass that could not fetch every member's proofs. */
+function scheduleIncompleteRetry(channelId: number, isPrivate: boolean | undefined): void {
+  if (retryTimers.has(channelId) || retriedOnce.has(channelId)) return;
+  retriedOnce.add(channelId);
+  retryTimers.set(channelId, setTimeout(() => {
+    retryTimers.delete(channelId);
+    const last = lastCover.get(channelId);
+    if (last) lastCover.set(channelId, { ...last, pass: 0 });
+    void coverChannelMembers(channelId, isPrivate);
+  }, INCOMPLETE_RETRY_MS));
 }
 
 /** Wrap the current channel key to any member device we haven't covered yet
- *  (new joiners). Throttled; FWW makes re-wraps to covered devices no-ops. */
-export async function coverChannelMembers(channelId: number): Promise<void> {
-  const ctx = await deviceCtx();
-  if (!ctx) return;
+ *  (new joiners), at the key's EXISTING epoch with its stored pair.
+ *
+ *  Throttled per channel: 60 s when the channel is (or may be) private — each
+ *  pass may call member-proofs — 10 s for a known-public one. `urgent` (a
+ *  membership-change event) bypasses that, bounded to one pass per 5 s.
+ *
+ *  A key of a LEGACY epoch cannot be covered (no pair): on a channel that may
+ *  rotate, a missing member triggers a rotation to a new arbitrated epoch
+ *  instead, at most once per channel per 10 min (escalation gate).
+ *
+ *  @param isPrivate the channel type as the caller knows it (`undefined` =
+ *    unknown → looked up; a still-unknown type defers the cover). PRIVATE
+ *    channels cover only members whose membership verifies (§3.9.2). */
+export async function coverChannelMembers(
+  channelId: number, isPrivate?: boolean, opts?: { urgent?: boolean },
+): Promise<void> {
+  const hint = establishHint('seed', channelId, isPrivate);
+  const urgent = opts?.urgent === true;
+  const g = await guardedCtx();
+  if (!g) return;
+  const { ctx, guard } = g;
   const now = Date.now();
-  if (now - (lastCoverMs.get(channelId) ?? 0) < COVER_THROTTLE_MS) return;
-  lastCoverMs.set(channelId, now);
+  const last = lastCover.get(channelId) ?? { pass: 0, urgent: 0 };
+  if (!coverAllowed(now, last, hint, urgent)) return;
+  lastCover.set(channelId, urgent ? { pass: now, urgent: now } : { ...last, pass: now });
   const scope = computeChannelScope(channelId);
   const scopeHex = toHex(scope);
-  let entry = cachedLatest(scopeHex);
-  if (!entry) {
-    const fetched = await fetchChannelKey(ctx, channelId, scope, scopeHex);
-    if (typeof fetched === 'string') return; // I don't have the key myself yet
-    entry = fetched;
-  }
   try {
-    const targets = await getChannelTargets(channelId);
-    const done = wrappedToDevices.get(ckey(scopeHex, entry.epoch)) ?? new Set<string>();
+    resumePersisted(ctx, guard, channelId, scopeHex, hint);
+    // Cover at the highest epoch we hold up to the node's highest + 256 (a
+    // hostile key above that is never chosen).
+    const hi = await nodeHighest(channelId, guard);
+    const bound = hi ? hi.epoch + EPOCH_HEADROOM : evidenceBound(channelId);
+    let latest = latestCandidate(channelKeys, scopeHex, bound);
+    if (!latest) {
+      const fetched = await fetchChannelKey(ctx, channelId, scope, scopeHex, undefined, guard, bound);
+      if (typeof fetched === 'string') return; // I don't have the key myself yet
+      latest = latestCandidate(channelKeys, scopeHex, bound);
+      if (!latest) return;
+    }
+    const epoch = latest.epoch;
+    latest.key.fill(0);
+    const done = wrappedToDevices.get(ckey(scopeHex, epoch)) ?? new Set<string>();
+    const { targets, incomplete } = await getChannelTargets(
+      channelId, hint, ctx.wallet, guard, (t) => done.has(targetKey(t)),
+    );
     const missing = targets.filter((t) => !done.has(targetKey(t)));
     if (missing.length > 0) {
-      await wrapKeyToMembers(ctx, channelId, scope, scopeHex, entry.key, entry.epoch, missing);
-      e2elog('channel cover: wrapped to new devices', { channelId, count: missing.length });
+      const st = await checkEntry(ctx, channelId, scope, scopeHex, epoch, hint, guard, bound);
+      const entry = channelKeys.primary(scopeHex, epoch);
+      try {
+        if (!entry) {
+          e2elog('channel cover skipped: key no longer held', { channelId, epoch });
+        } else if (coverAllowedFor(st, entry) && !channelKeys.checks.isLost(scopeHex, epoch, entry.key)) {
+          await wrapKeyToMembers(ctx, channelId, scopeHex, entry, epoch, missing, guard);
+          e2elog('channel cover: wrapped to new devices', { channelId, count: missing.length });
+        } else if (isLegacyEpoch(channelKeys, scopeHex, epoch, entry) && rotationAllowed(channelId) && !session.busy(channelId)) {
+          // Rotate-when-needed: a legacy epoch has no commitment pair to cover with.
+          const target = await legacyMoveTarget(channelId, scopeHex, guard, true);
+          if (target !== null) {
+            e2elog('channel cover: legacy epoch, rotating so new members get a key', { channelId, epoch, target });
+            void establishOnce(ctx, guard, channelId, target, { hint: true, purpose: 'rotate', knownToExist: false });
+          }
+        } else {
+          e2elog('channel cover skipped: key not confirmed as the epoch winner', { channelId, epoch, check: st });
+        }
+      } finally {
+        entry?.key.fill(0);
+      }
     }
+    if (incomplete) scheduleIncompleteRetry(channelId, isPrivate);
+    else retriedOnce.delete(channelId);
   } catch (e) {
-    lastCoverMs.set(channelId, 0);
-    e2elog('channel cover skipped', { err: (e as Error)?.message });
+    if (e instanceof AccountChangedError) {
+      // The maps were (or will be) cleared for the new account; touch nothing.
+      e2elog('channel cover aborted: account changed', { channelId });
+      return;
+    }
+    if (e instanceof CoverDeferredError) {
+      // Keep the throttle (W3): retrying immediately only repeats the lookup.
+      e2elog('channel cover deferred', { channelId, reason: e.message });
+      return;
+    }
+    // Allow a retry after the PUBLIC gap, never a tight loop.
+    const gap = hint === false ? PUBLIC_COVER_THROTTLE_MS : PRIVATE_COVER_THROTTLE_MS;
+    const cur = lastCover.get(channelId) ?? last;
+    lastCover.set(channelId, { ...cur, pass: now - gap + PUBLIC_COVER_THROTTLE_MS });
+    e2elog('channel cover skipped', { channelId, err: (e as Error)?.message });
   }
 }
 
-/** Best key we hold/can fetch for a scope (cache first, then a node fetch). */
-async function bestChannelKey(
-  ctx: DeviceCtx, channelId: number, scope: Uint8Array, scopeHex: string,
-): Promise<{ key: Uint8Array; epoch: number } | null> {
-  const cached = cachedLatest(scopeHex);
-  if (cached) return cached;
-  const fetched = await fetchChannelKey(ctx, channelId, scope, scopeHex);
-  return typeof fetched === 'string' ? null : fetched;
+/**
+ * The latest key we hold up to `maxEpoch` (node highest + 256), else the one
+ * the node serves from our slot (then held as `fetch` / `legacy`), or null.
+ * Any key: NOT a send key — the send decision is `decideSend`.
+ */
+async function sendCandidate(
+  ctx: DeviceCtx, channelId: number, scope: Uint8Array, scopeHex: string, guard: Guard, maxEpoch: number,
+): Promise<ChannelKeyInfo & { epoch: number } | null> {
+  const held = latestCandidate(channelKeys, scopeHex, maxEpoch);
+  if (held) return held;
+  const fetched = await fetchChannelKey(ctx, channelId, scope, scopeHex, undefined, guard, maxEpoch);
+  return typeof fetched === 'string' ? null : latestCandidate(channelKeys, scopeHex, maxEpoch);
+}
+
+/**
+ * Target of a gated move off a legacy epoch (`planLegacyMove`): max(verified
+ * base, node highest, authenticated highest) + 1, the gate consumed last.
+ */
+async function legacyMoveTarget(channelId: number, scopeHex: string, guard: Guard, allowed: boolean): Promise<number | null> {
+  const s = session;
+  const info = await nodeHighest(channelId, guard);
+  return planLegacyMove({
+    legacy: true,
+    allowed,
+    busy: s.busy(channelId),
+    verifiedBase: rotationBase(channelKeys, scopeHex, false, info ? info.epoch + EPOCH_HEADROOM : evidenceBound(channelId)),
+    nodeHighest: info ? info.epoch : null,
+    highestSeen: s.highestSeen(channelId),
+    gateOk: () => s.gate.tryEscalate(channelId),
+  });
+}
+
+/** The node's HIGHEST known epoch for the channel, or null when it cannot be read. */
+async function nodeHighest(channelId: number, guard: Guard): Promise<KeyCommitmentInfo | null> {
+  try {
+    const info = await withTimeout(getClient().getKeyCommitment(channelId), DEP_TIMEOUT_MS, 'key commitment');
+    guard('highest key epoch');
+    noteNodeHighest(channelId, info.epoch);
+    return info;
+  } catch (e) {
+    guard('highest key epoch');
+    e2elog('channel key: highest epoch unavailable', { channelId, err: (e as Error)?.message });
+    return null;
+  }
 }
 
 /**
@@ -246,84 +1039,279 @@ async function bestChannelKey(
  * channel key wrapped to a non-member — so they can't obtain the new key). No-op if
  * we already hold a key at ≥ floor. ANY member may rotate (not just mods): the node
  * bounds key flow to members, and the floor (set node-side on removal) caps the
- * target epoch, so a member can't over-rotate or grief. FWW + read-back-adopt
- * converge concurrent rotators onto one key.
+ * target epoch, so a member can't over-rotate or grief.
+ *
+ * NO-OP for a channel that may not rotate (item C): only a private-range id or
+ * a channel this account holds a creator pin for — a node must not be able to
+ * make members rotate a PUBLIC encrypted channel by reporting a floor.
+ *
+ * Rotation always verifies members (`establishHint('rotate')`). It first asks the
+ * node for its highest epoch: an epoch someone else already opened at ≥ floor is
+ * ADOPTED (the SDK waits for the winner's wrap); a persisted epoch this account was
+ * establishing is RESUMED; otherwise the next epoch is established. The node
+ * arbitrates concurrent rotators (one key per epoch); members wait for the key to
+ * become final (~120 s, "re-keying…").
+ *
+ * @param _isPrivate accepted for call-site symmetry; rotation always verifies.
  */
-export async function rotateChannelKey(channelId: number, floor: number): Promise<void> {
-  if (floor <= 0) return;
-  const ctx = await deviceCtx();
-  if (!ctx) return;
-  const scope = computeChannelScope(channelId);
-  const scopeHex = toHex(scope);
-  const best = await bestChannelKey(ctx, channelId, scope, scopeHex);
-  if (best && best.epoch >= floor) return; // already rotated
-  const targetEpoch = Math.max((best?.epoch ?? 0) + 1, floor);
+export async function rotateChannelKey(channelId: number, floor: number, _isPrivate?: boolean): Promise<void> {
+  if (!Number.isSafeInteger(floor) || floor <= 0) return;
+  if (!rotationAllowed(channelId)) {
+    e2elog('channel rotate ignored: channel may not rotate (public id, no creator pin)', { channelId });
+    return;
+  }
+  // The floor is node-supplied: at most one rotation per channel per 60 s;
+  // requests inside the gap collapse into one deferred run at the highest floor.
+  floorThrottle.request(channelId, floor, (f) => { void rotateNow(channelId, f, _isPrivate); });
+}
+
+async function rotateNow(channelId: number, floor: number, _isPrivate?: boolean): Promise<void> {
+  const g = await guardedCtx();
+  if (!g) return;
+  const { ctx, guard } = g;
+  const scopeHex = toHex(computeChannelScope(channelId));
   try {
-    let inflight = establishing.get(channelId);
-    if (!inflight) {
-      inflight = establishChannelKey(ctx, channelId, scope, scopeHex, targetEpoch)
-        .finally(() => establishing.delete(channelId));
-      establishing.set(channelId, inflight);
+    const info = await nodeHighest(channelId, guard);
+    if (!info) return;
+    // Only TRUSTED keys up to node highest + 256 count: a held hostile /
+    // laundered key at a huge epoch must neither suppress the rotation nor
+    // push its target there.
+    const cached = rotationBase(channelKeys, scopeHex, false, info.epoch + EPOCH_HEADROOM);
+    if (cached >= floor) return; // already rotated (by us or anyone)
+    const plan = planRotation({
+      floor, verifiedBase: cached, nodeHighest: info.epoch, nodeState: info.state,
+      persisted: readEstablishing(clientNetwork(), channelId),
+    });
+    if (plan.kind === 'done') return;
+    if (plan.kind === 'blocked') {
+      // A node-supplied floor beyond nodeHighest + 256 is never trusted (UNIFIED CLIENT GUARD).
+      e2elog('channel rotate refused: floor/target beyond the node bound', { channelId, floor, nodeHighest: info.epoch });
+      setIssue(session, channelId, 'node');
+      return;
     }
-    await inflight;
-    e2elog('channel rotate: established epoch', { channelId, targetEpoch });
+    const target = plan.target;
+    await establishOnce(ctx, guard, channelId, target, {
+      hint: establishHint('rotate', channelId, _isPrivate), purpose: 'rotate', knownToExist: false,
+    });
+    e2elog('channel rotate: done', { channelId, target });
   } catch (e) {
-    e2elog('channel rotate failed', { channelId, err: (e as Error)?.message });
+    if (!(e instanceof AccountChangedError)) e2elog('channel rotate failed', { channelId, err: (e as Error)?.message });
   }
 }
 
 /**
- * Ensure a channel key for sending. Returns the key, or `'waiting'` when none exists
- * yet and this client may not establish (a non-mod member must wait for a mod to
- * seed/cover the key), or `null` if the device isn't ready.
+ * Heal trigger (split the peer check could not see): a message at OUR
+ * CONFIRMED epoch that our key cannot decrypt means another member confirmed a
+ * different key — rotate to a new epoch. Anyone can send garbage ciphertext,
+ * so the escalation gate (once per channel per 10 min) is what bounds it; and
+ * only channels that may rotate (item C) heal.
+ */
+function maybeHeal(ctx: DeviceCtx, guard: Guard, channelId: number, epoch: number, entry: ChannelKeyInfo, scopeHex: string): void {
+  const s = session;
+  if (!shouldHeal(s, channelId, {
+    rotationAllowed: rotationAllowed(channelId),
+    keyConfirmed: entry.trusted && entry.final,
+    // Bounded by the node's highest epoch as read this session; unknown → no heal (fail closed).
+    isLatestEpoch: nodeHighestSeen.has(channelId)
+      && rotationBase(channelKeys, scopeHex, true, evidenceBound(channelId)) === epoch,
+  })) return;
+  e2elog('channel heal: undecryptable message at our confirmed epoch, rotating', { channelId, epoch });
+  void (async () => {
+    try {
+      const info = await nodeHighest(channelId, guard);
+      const target = Math.max(epoch, info?.epoch ?? 0, s.highestSeen(channelId)) + 1;
+      await establishOnce(ctx, guard, channelId, target, { hint: true, purpose: 'heal', knownToExist: false });
+    } catch (e) {
+      if (!(e instanceof AccountChangedError)) e2elog('channel heal failed', { channelId, err: (e as Error)?.message });
+    }
+  })();
+}
+
+type SendKey = { convKey: Uint8Array; epoch: number; ctx: DeviceCtx; guard: Guard };
+
+async function ensureKeyInternal(
+  channelId: number, canEstablish: boolean, floor: number, isPrivate: boolean | undefined,
+): Promise<SendKey | 'waiting' | 'rekeying' | null> {
+  const g = await guardedCtx();
+  if (!g) return null;
+  const { ctx, guard } = g;
+  const scope = computeChannelScope(channelId);
+  const scopeHex = toHex(scope);
+  const hint = establishHint('seed', channelId, isPrivate);
+  // Item C: a channel that may not rotate has no rotation floor.
+  const effFloor = rotationAllowed(channelId) ? floor : 0;
+
+  if (resumePersisted(ctx, guard, channelId, scopeHex, hint)) return 'rekeying';
+
+  // The send bound (UNIFIED CLIENT GUARD): the node's highest epoch + 256. A
+  // node we cannot read now falls back to what it said earlier this session;
+  // never read → wait (no key is sent unbounded).
+  const hi = await nodeHighest(channelId, guard);
+  const nodeHi = hi ? hi.epoch : nodeHighestSeen.get(channelId) ?? null;
+  if (nodeHi === null) return 'waiting';
+  const best = await sendCandidate(ctx, channelId, scope, scopeHex, guard, nodeHi + EPOCH_HEADROOM);
+  if (best && best.epoch >= effFloor) {
+    const bestEpoch = best.epoch;
+    // EARLY USE: our provisional first key, only while its establishment runs.
+    if (best.provisional && earlyLive.has(ckey(scopeHex, bestEpoch))) return { convKey: best.key, epoch: bestEpoch, ctx, guard };
+    best.key.fill(0);
+    const st = await checkEntry(ctx, channelId, scope, scopeHex, bestEpoch, hint, guard, nodeHi + EPOCH_HEADROOM);
+    const checked = channelKeys.primary(scopeHex, bestEpoch);
+    const legacy = !!checked && isLegacyEpoch(channelKeys, scopeHex, bestEpoch, checked);
+    checked?.key.fill(0);
+    // The whole decision is `decideSend` (channelKeyCore): the highest TRUSTED
+    // + FINAL key up to node highest + 256 (`bestForSend`); never an
+    // unconfirmed or unverified (node-served / vault-restored) key (W2, M19);
+    // a legacy move targets max(verified base, node highest, seen) + 1 (W1).
+    const moveAllowed = rotationAllowed(channelId) || (canEstablish && hint === false);
+    const s = session;
+    const plan = decideSend({
+      keys: channelKeys, scopeHex, best: { epoch: bestEpoch, legacy }, check: st, effFloor, nodeHighest: nodeHi,
+      moveAllowed, busy: s.busy(channelId), highestSeen: s.highestSeen(channelId),
+      gateOk: () => s.gate.tryEscalate(channelId),
+    });
+    try {
+      guard('send plan');
+    } catch (e) {
+      if (plan.kind === 'send') plan.key.fill(0);
+      throw e;
+    }
+    switch (plan.kind) {
+      case 'send':
+        void coverChannelMembers(channelId, isPrivate);
+        return { convKey: plan.key, epoch: plan.epoch, ctx, guard };
+      case 'adopt':
+        // A lost key is never deleted: the adopted winner becomes the primary
+        // and the lost key stays an alternate (decryptable, backed up).
+        void establishOnce(ctx, guard, channelId, plan.epoch, { hint, purpose: 'adopt', knownToExist: true });
+        return 'rekeying';
+      case 'move':
+        e2elog('channel send: unverifiable legacy key, moving to an arbitrated epoch', { channelId, epoch: bestEpoch, target: plan.target });
+        void establishOnce(ctx, guard, channelId, plan.target, {
+          hint: rotationAllowed(channelId) ? true : hint, purpose: rotationAllowed(channelId) ? 'rotate' : 'seed', knownToExist: false,
+        });
+        return 'rekeying';
+      case 'wait':
+        return 'waiting';
+    }
+  }
+
+  if (best) {
+    best.key.fill(0);
+    // We hold a key but it's below the rotation floor (compromised after a removal).
+    // Rotate (any member may) in the background; send once the new key is final.
+    void rotateChannelKey(channelId, effFloor, isPrivate);
+    return 'rekeying';
+  }
+
+  // No key at all: is there an epoch on the node? (read above; unreadable now → wait)
+  const info = hi;
+  if (!info) return 'waiting';
+  if (info.epoch >= 1) {
+    if (effFloor > info.epoch) {
+      void rotateChannelKey(channelId, effFloor, isPrivate);
+      return 'rekeying';
+    }
+    // Public channel whose latest epoch predates arbitration: rewired members
+    // cannot cover us there, and any member may seed a public channel — open
+    // the next (arbitrated) epoch, at most once per channel per 10 min.
+    if (info.state === 'legacy' && canEstablish && !rotationAllowed(channelId) && hint === false
+        && session.gate.tryEscalate(channelId)) {
+      const target = Math.max(info.epoch, rotationBase(channelKeys, scopeHex, false, info.epoch + EPOCH_HEADROOM), session.highestSeen(channelId)) + 1;
+      void establishOnce(ctx, guard, channelId, target, { hint, purpose: 'seed', knownToExist: false });
+      return 'rekeying';
+    }
+    // Our own establishment for it is still running (e.g. a seed before its
+    // early key is out): that is "re-keying", not "waiting for a cover".
+    if (session.busy(channelId)) return 'rekeying';
+    // A key exists that we were not given yet: wait for a member to cover us.
+    requestVaultRestore();
+    return 'waiting';
+  }
+
+  // Brand-new channel → INITIAL seed (mods only).
+  if (!canEstablish) return 'waiting';
+  // A seed is already running (double send): it publishes no second key; only
+  // its early-use key — cached as soon as the node records it — may be used.
+  if (session.busy(channelId)) {
+    const cur = channelKeys.ring.latest(scopeHex);
+    if (cur && cur.provisional && earlyLive.has(ckey(scopeHex, cur.epoch))) return { convKey: cur.key, epoch: cur.epoch, ctx, guard };
+    cur?.key.fill(0);
+    return 'rekeying';
+  }
+  const targetEpoch = Math.max(1, effFloor);
+  // EARLY USE only for the very first key while we are the channel's only member.
+  let alone = false;
+  if (targetEpoch === 1) {
+    try {
+      const { targets, incomplete } = await getChannelTargets(channelId, hint, ctx.wallet, guard);
+      // Only a COMPLETE member set proves we are alone (an incomplete proof pass
+      // may have dropped other members; then the first key waits for FINAL).
+      alone = earlyUseAlone(targets, incomplete, ctx.wallet);
+    } catch (e) {
+      if (e instanceof AccountChangedError) throw e;
+      alone = false;
+    }
+  }
+  if (!alone) {
+    // Other members exist: the first key is used only once FINAL, like a rotation.
+    void establishOnce(ctx, guard, channelId, targetEpoch, { hint, purpose: 'seed', knownToExist: false });
+    return 'rekeying';
+  }
+  let resolveEarly!: (k: EpochKey) => void;
+  const early = new Promise<EpochKey>((r) => { resolveEarly = r; });
+  const chain = establishOnce(ctx, guard, channelId, targetEpoch, {
+    hint, purpose: 'seed', knownToExist: false,
+    onEarlyKey: (k) => resolveEarly(k),
+  });
+  const first = await Promise.race([
+    chain.then((r) => ({ r })),
+    early.then((k) => ({ k })),
+  ]);
+  guard('establish before send');
+  if ('k' in first) return { convKey: first.k.key, epoch: first.k.epoch, ctx, guard };
+  const r = first.r;
+  if (r && r.kind === 'key' && r.confirmed) {
+    // Only when the keyring's primary there is a trusted FINAL key (ours, or a winner that outranks it).
+    const e = channelKeys.primary(scopeHex, r.key.epoch);
+    if (e && e.trusted && e.final) return { convKey: e.key, epoch: r.key.epoch, ctx, guard };
+    e?.key.fill(0);
+  }
+  return r && r.kind === 'pending' ? 'rekeying' : 'waiting';
+}
+
+/**
+ * Ensure a channel key for sending. Returns the key, `'rekeying'` while a key
+ * epoch is being established/confirmed (~2 min after a rotation), `'waiting'`
+ * when none exists yet and this client may not establish (a non-mod member
+ * must wait for a mod to seed/cover the key), or `null` if the device isn't ready.
  *
  * Enforces the rotation floor (P2d): we never send under an epoch below `floor`
  * (a removed member still holds those keys). If our latest key is below the floor we
- * rotate to a fresh epoch first.
+ * rotate to a fresh epoch first. A channel that may not rotate (public id, no
+ * creator pin) has no floor (item C).
  *
  * @param canEstablish creator/mods only — gates SEEDING the first epoch (client policy
  *   matching the node's group-key model; see l2-node 0.72.0). Rotation to the floor is
  *   NOT gated (any member may, per `rotateChannelKey`).
  * @param floor lowest epoch we may encrypt under (from the channel's `key_epoch_floor`).
+ * @param isPrivate the channel type as the caller knows it (`undefined` = unknown);
+ *   private channels only wrap to verified members.
+ * @throws AccountChangedError when the account changes while establishing.
  */
 export async function ensureChannelKeyForSend(
-  channelId: number, canEstablish: boolean, floor = 0,
-): Promise<{ convKey: Uint8Array; epoch: number } | 'waiting' | null> {
-  const ctx = await deviceCtx();
-  if (!ctx) return null;
-  const scope = computeChannelScope(channelId);
-  const scopeHex = toHex(scope);
-
-  const best = await bestChannelKey(ctx, channelId, scope, scopeHex);
-  if (best && best.epoch >= floor) {
-    void coverChannelMembers(channelId);
-    return { convKey: best.key, epoch: best.epoch };
-  }
-
-  if (best) {
-    // We hold a key but it's below the rotation floor (compromised after a removal).
-    // Rotate (any member may) and use the post-rotation key.
-    await rotateChannelKey(channelId, floor);
-    const after = cachedLatest(scopeHex);
-    if (after && after.epoch >= floor) return { convKey: after.key, epoch: after.epoch };
-    return 'waiting';
-  }
-
-  // No key at all → INITIAL seed (mods only).
-  if (!canEstablish) return 'waiting';
-  const targetEpoch = Math.max(1, floor);
-  let inflight = establishing.get(channelId);
-  if (!inflight) {
-    inflight = establishChannelKey(ctx, channelId, scope, scopeHex, targetEpoch)
-      .finally(() => establishing.delete(channelId));
-    establishing.set(channelId, inflight);
-  }
-  const res = await inflight;
-  return { convKey: res.key, epoch: res.epoch };
+  channelId: number, canEstablish: boolean, floor = 0, isPrivate?: boolean,
+): Promise<{ convKey: Uint8Array; epoch: number } | 'waiting' | 'rekeying' | null> {
+  const r = await ensureKeyInternal(channelId, canEstablish, floor, isPrivate);
+  if (r === 'waiting' || r === 'rekeying' || r === null) return r;
+  return { convKey: r.convKey, epoch: r.epoch };
 }
 
 /** Build a signed, encrypted ChatMessage for a private channel. `floor` is the
- *  channel's `key_epoch_floor` (P2d) — the message is encrypted at ≥ floor. */
+ *  channel's `key_epoch_floor` (P2d) — the message is encrypted at ≥ floor.
+ *  Signed with the signer of the account captured BEFORE the key work, after a
+ *  final account check — never with whatever signer is active by then.
+ *  `'rekeying'`: a key epoch is being established (show "re-keying…", retry). */
 export async function buildEncryptedChannelMsg(
   channelId: number, canEstablish: boolean, text: string,
   opts?: {
@@ -342,18 +1330,25 @@ export async function buildEncryptedChannelMsg(
     viaButton?: boolean;
   },
   floor = 0,
-): Promise<Uint8Array | 'waiting'> {
-  const established = await ensureChannelKeyForSend(channelId, canEstablish, floor);
-  if (established === 'waiting') return 'waiting';
+  isPrivate?: boolean,
+): Promise<Uint8Array | 'waiting' | 'rekeying'> {
+  const established = await ensureKeyInternal(channelId, canEstablish, floor, isPrivate);
+  if (established === 'waiting' || established === 'rekeying') return established;
   if (!established) throw new Error('device not ready for encrypted channels');
-  const signer = getSigner();
-  if (!signer) throw new Error('no signer');
-  return buildEncryptedChannelMessage(signer, {
-    channelId, convKey: established.convKey, epoch: established.epoch,
-    text, replyTo: opts?.replyTo, mentions: opts?.mentions,
-    contentRating: opts?.contentRating, attachments: opts?.attachments,
-    media: opts?.media, viaButton: opts?.viaButton,
-  });
+  established.guard('build channel message');
+  const signer = established.ctx.signer;
+  try {
+    if (!signer) throw new Error('no signer');
+    return await buildEncryptedChannelMessage(signer, {
+      channelId, convKey: established.convKey, epoch: established.epoch,
+      text, replyTo: opts?.replyTo, mentions: opts?.mentions,
+      contentRating: opts?.contentRating, attachments: opts?.attachments,
+      media: opts?.media, viaButton: opts?.viaButton,
+    });
+  } finally {
+    // The keyring hands out COPIES: wipe ours once the message is sealed.
+    established.convKey.fill(0);
+  }
 }
 
 interface RawChannelPayload {
@@ -366,6 +1361,11 @@ interface RawChannelPayload {
 /**
  * Decrypt a channel message for rendering. v1 plaintext (`content` set, no
  * `enc_content`) returns as-is; v2 fetches the channel key for the message's epoch.
+ *
+ * A successful decrypt is AUTHENTICATED evidence that the epoch exists (it
+ * feeds `highestEpochSeen`); a raw `key_epoch` field never is. A message at
+ * our CONFIRMED latest epoch that our key cannot decrypt fires the gated heal
+ * trigger.
  */
 export async function decryptChannelMessage(
   payload: number[] | Uint8Array | string, channelId: number,
@@ -386,14 +1386,28 @@ export async function decryptChannelMessage(
   const nonce = asBytes(decoded.enc_nonce);
   if (!nonce) return { kind: 'error' };
   const epoch = decoded.key_epoch ?? 1;
+  if (!Number.isSafeInteger(epoch) || epoch < 1) return { kind: 'error' };
 
-  const ctx = await deviceCtx();
-  if (!ctx) return { kind: 'waiting' };
+  const g = await guardedCtx();
+  if (!g) return { kind: 'waiting' };
+  const { ctx, guard } = g;
+  const s = session;
   const scope = computeChannelScope(channelId);
   const scopeHex = toHex(scope);
-  let key = channelKeys.get(ckey(scopeHex, epoch));
-  if (!key) {
-    const fetched = await fetchChannelKey(ctx, channelId, scope, scopeHex, epoch);
+  let held = channelKeys.ring.entriesAt(scopeHex, epoch);
+  const fromCache = held.length > 0;
+  if (!fromCache) {
+    let fetched: FetchResult;
+    try {
+      // The ceiling for a node-served key: the node's highest epoch + 256, read now
+      // when this session has not read it yet (unreadable → "waiting", never unbounded).
+      let ceiling = nodeHighestSeen.get(channelId);
+      if (ceiling === undefined) ceiling = (await nodeHighest(channelId, guard))?.epoch;
+      if (ceiling === undefined) return { kind: 'waiting' };
+      fetched = await fetchChannelKey(ctx, channelId, scope, scopeHex, epoch, guard, ceiling + EPOCH_HEADROOM);
+    } catch {
+      return { kind: 'waiting' }; // account changed mid-fetch: render nothing for it
+    }
     if (fetched === 'missing') {
       // Pull the wallet-encrypted vault in the background (forward-only joiners
       // won't have old epoch keys on the node); next retry finds the restored key.
@@ -401,12 +1415,34 @@ export async function decryptChannelMessage(
       return { kind: 'waiting' };
     }
     if (fetched === 'corrupt') return { kind: 'error' };
-    key = fetched.key;
+    held = channelKeys.ring.entriesAt(scopeHex, epoch);
+    if (held.length === 0) return { kind: 'waiting' };
   }
   try {
-    const pt = decryptDmContent(key, scope, epoch, enc, nonce);
-    return { kind: 'text', text: pt.text, media: pt.media };
-  } catch {
+    const used = held[0]!;
+    // Evidence only after a SUCCESSFUL decrypt under the PRIMARY key when it is
+    // TRUSTED (author-verified + pair-consistent; never the raw `key_epoch`,
+    // never a legacy / vault / fetched key, never an alternate).
+    const res = decryptAndNote(
+      () => decryptDmContent(used.key, scope, epoch, enc, nonce),
+      () => { if (s === session && used.trusted) s.noteAuthEpoch(channelId, epoch); },
+    );
+    if (res.ok) return { kind: 'text', text: res.value.text, media: res.value.media };
+    // Different keys kept for this epoch (never-overwrite rule): try them too.
+    for (const alt of held.slice(1)) {
+      try {
+        const pt = decryptDmContent(alt.key, scope, epoch, enc, nonce);
+        return { kind: 'text', text: pt.text, media: pt.media };
+      } catch { /* next */ }
+    }
+    if (fromCache) {
+      try {
+        guard('heal trigger');
+        maybeHeal(ctx, guard, channelId, epoch, used, scopeHex);
+      } catch { /* account changed: nothing for it */ }
+    }
     return { kind: 'error' };
+  } finally {
+    wipeInfos(held);
   }
 }

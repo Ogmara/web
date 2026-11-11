@@ -19,6 +19,8 @@ import { t } from '../i18n/init';
 import { getClient, getCurrentNodeUrl } from '../lib/api';
 import { onWsEvent } from '../lib/ws';
 import { coverChannelMembers, rotateChannelKey } from '../lib/channelCrypto';
+import { CHANNEL_TYPE_PRIVATE } from '@ogmara/sdk';
+import { privateHintFor } from '../lib/privateCover';
 
 // Per-node cache of the last-seen channel list. Channel logos are already
 // browser-cached (the node serves them immutable), but on every refresh the
@@ -1119,8 +1121,20 @@ export const Sidebar: Component<{ onNavigate?: () => void }> = (props) => {
       if (currentChannelId() === ev.channel_id) navigate('/news');
       return;
     }
+    // Channel type for verify-before-cover (web 0.85.0): from the listed record
+    // for THIS id, else `undefined` so channelCrypto looks it up (never a guess).
+    // A private-range id is always private, whatever the listed record says.
+    let isPrivate: boolean | undefined;
+    try {
+      const listed = (allChannels() ?? []).find((c) => c.channel_id === ev.channel_id);
+      isPrivate = privateHintFor(ev.channel_id, !!listed, listed?.channel_type, CHANNEL_TYPE_PRIVATE);
+    } catch {
+      // errored resource read throws — let channelCrypto look it up
+      isPrivate = privateHintFor(ev.channel_id, false, undefined, CHANNEL_TYPE_PRIVATE);
+    }
     if (ev.action === 'join' && !isMe && joinedSignal().has(ev.channel_id)) {
-      void coverChannelMembers(ev.channel_id);
+      // A joiner is waiting for the key: bypass the normal throttle (bounded).
+      void coverChannelMembers(ev.channel_id, isPrivate, { urgent: true });
     }
     // P2d: a removal raised the channel's key-epoch floor — re-key to it (wrapping
     // a fresh key to the remaining members only) so the removed member can't read
@@ -1128,7 +1142,7 @@ export const Sidebar: Component<{ onNavigate?: () => void }> = (props) => {
     // (even if I'm not viewing the channel) so rotation isn't deferred to a mod's view.
     if ((ev.action === 'kick' || ev.action === 'ban' || ev.action === 'leave')
         && !isMe && ev.key_epoch_floor && joinedSignal().has(ev.channel_id)) {
-      void rotateChannelKey(ev.channel_id, ev.key_epoch_floor);
+      void rotateChannelKey(ev.channel_id, ev.key_epoch_floor, isPrivate);
     }
   });
   onCleanup(memberWsCleanup);

@@ -289,3 +289,43 @@ test('N1: the banner routes the Replace outcome through replaceResultMessageKey'
   assert.doesNotMatch(src, /out === 'empty'/);
   assert.doesNotMatch(src, /t\('keyvault_replaced'\)/);
 });
+
+// --- Paused backups (keyring adoption, web 0.85.0) -----------------------------------------
+
+test('paused backup: every banner string exists in all 7 locales with its placeholders', () => {
+  const keys = ['keyvault_too_large_body', 'keyvault_overflow_body', 'keyvault_prune', 'keyvault_prune_confirm',
+    'keyvault_prune_nothing', 'keyvault_pruned', 'keyvault_prune_members_confirm', 'keyvault_prune_alternates_confirm',
+    'keyvault_prune_primaries_confirm', 'keyvault_prune_primaries_confirm2'];
+  const en = JSON.parse(readFileSync(new URL('../i18n/locales/en.json', import.meta.url), 'utf8'));
+  for (const lang of LOCALES) {
+    const dict = JSON.parse(readFileSync(new URL(`../i18n/locales/${lang}.json`, import.meta.url), 'utf8'));
+    for (const k of keys) {
+      assert.ok(typeof dict[k] === 'string' && dict[k].length > 0, `${lang}: ${k}`);
+      if (lang !== 'en') assert.notEqual(dict[k], en[k], `${lang}: ${k} translated`);
+    }
+    assert.match(dict.keyvault_prune_confirm, /\{\{count\}\}[\s\S]*\{\{kb\}\}/, `${lang}: confirm placeholders`);
+    assert.match(dict.keyvault_pruned, /\{\{count\}\}/, `${lang}: pruned placeholder`);
+    assert.match(dict.keyvault_prune_alternates_confirm, /\{\{atRisk\}\}/, `${lang}: at-risk placeholder`);
+  }
+});
+
+test('paused backup: the banner shows the paused kinds, never offers Replace for them, and prunes only after a dry-run confirm', () => {
+  const src = readFileSync(new URL('../components/KeyVaultBanner.tsx', import.meta.url), 'utf8');
+  const kv = readFileSync(new URL('./keyVault.ts', import.meta.url), 'utf8');
+  assert.match(src, /case 'too-large': return t\('keyvault_too_large_body'\);/);
+  assert.match(src, /case 'overflow': return t\('keyvault_overflow_body'\);/);
+  assert.match(src, /<Show when=\{!isMismatch\(\) && !isPaused\(\)\}>/);
+  const prune = src.slice(src.indexOf('const handlePrune'));
+  const acct = prune.indexOf('keyVaultAccount()');
+  const preview = prune.indexOf('previewKeyVaultPrune()');
+  const confirm = prune.indexOf("window.confirm(t('keyvault_prune_confirm'");
+  const run = prune.indexOf('pruneKeyVaultAndRetry(account, plan)');
+  assert.ok(acct >= 0 && acct < preview && preview < confirm && confirm < run, 'account captured, dry run, confirm, then prune');
+  assert.match(prune, /if \(!ok\) return;/);
+  // the last resort needs a second, stronger confirm; the alternates confirm shows the at-risk count
+  assert.match(prune, /t\('keyvault_prune_primaries_confirm'[\s\S]{0,160}&& window\.confirm\(t\('keyvault_prune_primaries_confirm2'/);
+  assert.match(prune, /atRisk: cls\.ownAlternatesAtRisk\.count/);
+  assert.match(kv, /commit: commitKeyring,/, 'two-step export: commit only after publish');
+  assert.match(kv, /classifySnapshotError,/, 'export refusals are classified, never a silent success');
+  assert.match(kv, /if \(!forAccount \|\| walletAddress\(\) !== forAccount\.wallet \|\| getSwitchGeneration\(\) !== forAccount\.generation\) return 'stale';/);
+});

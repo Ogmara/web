@@ -16,6 +16,7 @@ import {
   deviceMappingFailed,
   deviceMappingError,
   relinkDevice,
+  DEVICE_LINK_SIG_REQUIRED,
 } from '../lib/auth';
 import { navigate } from '../lib/router';
 
@@ -39,12 +40,19 @@ export const DeviceMappingBanner: Component = () => {
     && deviceMappingFailed()
     && !dismissed();
 
+  // The wallet refused / could not sign the device claim. The node rejects a
+  // device-signed claim (l2-node 0.142.0), so say exactly what is needed
+  // instead of surfacing the raw sentinel.
+  const sigRequired = () => deviceMappingError() === DEVICE_LINK_SIG_REQUIRED;
+  const errorDetail = () => (sigRequired() ? t('device_link_sig_required') : deviceMappingError());
+
   const handleRelink = async () => {
     setRetrying(true);
     setResultMsg('');
     try {
       const ok = await relinkDevice();
-      if (!ok) setResultMsg(t('device_link_failed'));
+      // The sig-required case is already shown as the detail line above.
+      if (!ok && !sigRequired()) setResultMsg(t('device_link_failed'));
     } finally {
       setRetrying(false);
     }
@@ -56,8 +64,8 @@ export const DeviceMappingBanner: Component = () => {
         <div class="device-banner-text">
           <strong>{t('device_link_title')}</strong>
           <span>{t('device_link_body')}</span>
-          <Show when={deviceMappingError()}>
-            <span class="device-banner-detail">{deviceMappingError()}</span>
+          <Show when={errorDetail()}>
+            <span class="device-banner-detail">{errorDetail()}</span>
           </Show>
           <Show when={resultMsg()}>
             <span class="device-banner-detail">{resultMsg()}</span>

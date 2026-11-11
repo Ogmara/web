@@ -9,12 +9,23 @@
  *    wallet's key, or the node has no copy of a vault this device has seen.
  *    Backups wait; "Replace backup" (behind a confirm) overwrites the node's
  *    vault with this device's keys, which can lose keys only the old backup had.
+ *  - `too-large` / `overflow`: the channel keyring refused to export (the keys
+ *    to keep exceed the vault budget / the vault holds more unknown entries
+ *    than this app keeps). No backup is made — it would shrink the vault. For
+ *    `too-large` the user may "Free up space": one prune level per click,
+ *    least risky first (node-served keys, then one flooded channel's member
+ *    wraps, then restored alternates — may hold own outranked keys — and as
+ *    the last resort, behind two confirms, restored history keys); every level
+ *    is a dry run whose counts the confirm shows before anything is removed.
+ *    Replace is not offered (it cannot help).
  */
 
 import { Component, Show, createSignal, createEffect } from 'solid-js';
 import { t } from '../i18n/init';
 import { authStatus } from '../lib/auth';
-import { keyVaultIssue, keyVaultAccount, retryKeyVault, replaceKeyVault } from '../lib/keyVault';
+import {
+  keyVaultIssue, keyVaultAccount, retryKeyVault, replaceKeyVault, previewKeyVaultPrune, pruneKeyVaultAndRetry,
+} from '../lib/keyVault';
 import { replaceResultMessageKey } from '../lib/keyVaultCore';
 
 const shortAddr = (a: string) => (a.length > 20 ? `${a.slice(0, 10)}…${a.slice(-6)}` : a);
@@ -37,13 +48,66 @@ export const KeyVaultBanner: Component = () => {
 
   const visible = () => authStatus() === 'ready' && !!keyVaultIssue() && !dismissed();
   const isMismatch = () => keyVaultIssue()?.kind === 'wallet-mismatch';
+  const isPaused = () => {
+    const k = keyVaultIssue()?.kind;
+    return k === 'too-large' || k === 'overflow';
+  };
+  const isTooLarge = () => keyVaultIssue()?.kind === 'too-large';
 
   const title = () => (isMismatch() ? t('keyvault_mismatch_title') : t('keyvault_blocked_title'));
   const body = () => {
     const issue = keyVaultIssue();
     if (!issue) return '';
     if (issue.kind === 'wallet-mismatch') return t('keyvault_mismatch_body', { wallet: shortAddr(issue.wallet) });
-    return issue.kind === 'unreadable' ? t('keyvault_unreadable_body') : t('keyvault_missing_body');
+    switch (issue.kind) {
+      case 'unreadable': return t('keyvault_unreadable_body');
+      case 'too-large': return t('keyvault_too_large_body');
+      case 'overflow': return t('keyvault_overflow_body');
+      default: return t('keyvault_missing_body');
+    }
+  };
+
+  /**
+   * The user-confirmed prune ladder (one level per click, least risky first):
+   * a DRY RUN of the next level that would remove something, a confirm that
+   * shows its counts, then the prune and one backup retry. The last resort
+   * (restored primary-name keys: most likely our own history) needs a
+   * second, more strongly worded confirm.
+   */
+  const handlePrune = () => {
+    // Captured before any confirm: the prune runs only for THIS account.
+    const account = keyVaultAccount();
+    if (!account) return;
+    setResultMsg('');
+    const plan = previewKeyVaultPrune();
+    if (!plan) {
+      setResultMsg(t('keyvault_prune_nothing'));
+      return;
+    }
+    const cls = plan.result.byClass;
+    const kb = (bytes: number) => Math.max(1, Math.round(bytes / 1024));
+    let ok: boolean;
+    switch (plan.level) {
+      case 'nodeServed':
+        ok = window.confirm(t('keyvault_prune_confirm', { count: cls.nodeServed.count, kb: kb(cls.nodeServed.bytes) }));
+        break;
+      case 'memberWraps':
+        ok = window.confirm(t('keyvault_prune_members_confirm', { count: cls.memberWraps.count, kb: kb(cls.memberWraps.bytes) }));
+        break;
+      case 'restoredAlternates':
+        ok = window.confirm(t('keyvault_prune_alternates_confirm', {
+          count: cls.restoredAlternates.count, kb: kb(cls.restoredAlternates.bytes), atRisk: cls.ownAlternatesAtRisk.count,
+        }));
+        break;
+      case 'restoredPrimaries':
+        ok = window.confirm(t('keyvault_prune_primaries_confirm', { count: cls.restoredPrimaries.count, kb: kb(cls.restoredPrimaries.bytes) }))
+          && window.confirm(t('keyvault_prune_primaries_confirm2', { count: cls.restoredPrimaries.count }));
+        break;
+    }
+    if (!ok) return;
+    const out = pruneKeyVaultAndRetry(account, plan);
+    if (out === 'stale' || out === 'not-paused') return;
+    setResultMsg(out.removedCount > 0 ? t('keyvault_pruned', { count: out.removedCount }) : t('keyvault_prune_nothing'));
   };
 
   const handleRetry = () => {
@@ -82,7 +146,7 @@ export const KeyVaultBanner: Component = () => {
             <button type="button" class="keyvault-banner-btn" onClick={handleRetry} disabled={busy()}>
               {t('keyvault_retry')}
             </button>
-            <Show when={!isMismatch()}>
+            <Show when={!isMismatch() && !isPaused()}>
               <button
                 type="button"
                 class="keyvault-banner-btn-secondary"
@@ -90,6 +154,16 @@ export const KeyVaultBanner: Component = () => {
                 disabled={busy()}
               >
                 {t('keyvault_replace')}
+              </button>
+            </Show>
+            <Show when={isTooLarge()}>
+              <button
+                type="button"
+                class="keyvault-banner-btn-secondary"
+                onClick={handlePrune}
+                disabled={busy()}
+              >
+                {t('keyvault_prune')}
               </button>
             </Show>
             <button

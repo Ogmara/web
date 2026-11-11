@@ -72,8 +72,32 @@ export interface RestoreDeps<Resp, Keyring> extends VaultCoreDeps {
 }
 
 export interface PublishDeps<Sealed, Keyring> extends VaultCoreDeps {
-  /** Snapshot of the current keyring (taken synchronously at start). */
+  /**
+   * Snapshot of the current keyring, taken right before sealing (after the
+   * remote merge). May throw: see {@link PublishDeps.classifySnapshotError}.
+   * Must be side-effect free: what it prepares is committed by
+   * {@link PublishDeps.commit} only after a successful publish.
+   */
   snapshot(): Keyring;
+  /**
+   * Cheap "anything to back up?" check run before the wallet is asked for the
+   * backup key (no export built). Without it, a snapshot is taken for that.
+   */
+  hasKeys?(): boolean;
+  /**
+   * Called with the published snapshot ONLY after the node accepted it (and
+   * the account is still the one it was sealed for): e.g. the channel
+   * keyring's `commitExport`. A failed / stale publish never commits.
+   */
+  commit?(keyring: Keyring): void;
+  /**
+   * Map a `snapshot()` error to an outcome: `'paused'` — the keyring refuses
+   * to export (sdk-js `ChannelKeyringError` `vault_too_large` /
+   * `opaque_overflow`: a backup would shrink the vault, so none is made and the
+   * user is told); `'stale'` — exported for an outdated account. `null` (or no
+   * classifier): rethrown, i.e. `failed`.
+   */
+  classifySnapshotError?(e: unknown): 'paused' | 'stale' | null;
   isEmpty(keyring: Keyring): boolean;
   seal(key: Uint8Array, keyring: Keyring): Sealed;
   publish(sealed: Sealed): Promise<void>;
@@ -180,9 +204,37 @@ export async function runRestore<Resp, Keyring>(deps: RestoreDeps<Resp, Keyring>
  *  - `unavailable` — signed out, or no backup key (declined / mismatch)
  *  - `blocked`     — publishing is not allowed now (`canPublish()` false)
  *  - `stale`       — the account changed mid-flight; nothing sent
- *  - `failed`      — the node / network refused it
+ *  - `failed`      — the node / network refused it, or the remote vault could
+ *                    not be re-read before sealing (retried)
+ *  - `unreadable`  — the remote vault re-read before sealing can't be opened
+ *                    under our own key: nothing sent (it would be overwritten)
+ *  - `paused`      — the keyring refused to export (too large / too many
+ *                    unknown entries): nothing sent, the user is told
+ *  - `missing`     — the remote re-read before sealing answered 404 although
+ *                    this device has seen this wallet's vault (the node lacks
+ *                    a copy): nothing sent, restore BLOCKED (missing)
  */
-export type PublishOutcome = 'published' | 'empty' | 'unavailable' | 'blocked' | 'stale' | 'failed';
+export type PublishOutcome = 'published' | 'empty' | 'unavailable' | 'blocked' | 'stale' | 'failed' | 'unreadable' | 'paused' | 'missing';
+
+/**
+ * The remote vault I/O used to RE-OPEN AND MERGE the remote vault before
+ * every seal (the vault is one last-write-wins record: sealing without the
+ * remote first would overwrite keys another device added since our restore).
+ */
+export interface RemoteMergeDeps<Resp, Keyring> {
+  /** GET the remote vault; `null` only on a true 404; throws on transient errors. */
+  fetchVault(): Promise<Resp | null>;
+  /** Decrypt (throws on auth failure / corrupt blob / unsupported format). */
+  open(key: Uint8Array, resp: Resp): Keyring;
+  /** Merge into the in-memory key caches (never clobbers a held key). */
+  importKeys(keyring: Keyring): Record<string, unknown>;
+  /**
+   * `keyVaultSeen` for `wallet` (see `RestoreDeps.seenMarker`): a 404 before
+   * the seal for a wallet whose vault this device has seen is `missing`, never
+   * a reason to publish over it. `null` = can't tell now.
+   */
+  seenMarker(wallet: string): boolean | null;
+}
 
 /**
  * The i18n key the key-vault banner shows after the user confirmed "Replace
@@ -201,20 +253,87 @@ export function replaceResultMessageKey(out: PublishOutcome): string | null {
   }
 }
 
-export async function runPublish<Sealed, Keyring>(deps: PublishDeps<Sealed, Keyring>): Promise<PublishOutcome> {
+/** `snapshot()` with its errors mapped (see {@link PublishDeps.classifySnapshotError}). */
+function takeSnapshot<Sealed, Keyring>(deps: PublishDeps<Sealed, Keyring>): { keyring: Keyring } | 'paused' | 'stale' {
+  try {
+    return { keyring: deps.snapshot() };
+  } catch (e) {
+    const c = deps.classifySnapshotError?.(e) ?? null;
+    if (c) return c;
+    throw e;
+  }
+}
+
+/**
+ * One publish: snapshot (empty → nothing), backup key, then — when `remote`
+ * is given — RE-OPEN AND MERGE the remote vault, and only then snapshot again
+ * and seal. The account is re-checked after every await; the final snapshot
+ * and the seal run with no await in between (the keys exported are the ones
+ * of the account checked last). `remote: null` skips the merge: ONLY for a
+ * user-confirmed "Replace backup" of a vault our key cannot open or the node lacks.
+ */
+export async function runPublish<Sealed, Keyring, Resp = unknown>(
+  deps: PublishDeps<Sealed, Keyring> & { remote?: RemoteMergeDeps<Resp, Keyring> | null },
+): Promise<PublishOutcome> {
   const stamp = stampAccount(deps);
   if (!stamp) return 'unavailable';
-  const keyring = deps.snapshot();
-  if (deps.isEmpty(keyring)) return 'empty';
+  if (deps.hasKeys) {
+    if (!deps.hasKeys()) return 'empty';
+  } else {
+    const first = takeSnapshot(deps);
+    if (typeof first === 'string') return first;
+    if (deps.isEmpty(first.keyring)) return 'empty';
+  }
   const owned = await deps.ensureBackupKey();
   if (!stampStillCurrent(deps, stamp)) return 'stale';
   // Also refuses a key zeroed by a session clear (see `usable`).
   if (!usable(owned, stamp.wallet)) return 'unavailable';
-  // Gate AFTER the last await: the restore state may have changed while the
-  // wallet was signing.
   if (!deps.canPublish()) return 'blocked';
-  // No await between these checks and sealing; `publish` is handed the blob
-  // synchronously, so it signs under the account checked here.
+  const remote = deps.remote;
+  if (remote) {
+    let resp: Resp | null;
+    try {
+      resp = await remote.fetchVault();
+    } catch (e) {
+      if (!stampStillCurrent(deps, stamp)) return 'stale';
+      deps.log('keyvault: pre-backup fetch of the remote vault failed (will retry)', { err: (e as Error)?.message });
+      return 'failed';
+    }
+    if (!stampStillCurrent(deps, stamp)) return 'stale';
+    if (!usable(owned, stamp.wallet)) return 'unavailable';
+    if (!resp) {
+      // A 404 is "nothing to merge" ONLY for a wallet this device never saw a
+      // vault for (a first backup). With the marker set the node is missing a
+      // copy that exists elsewhere: publishing would overwrite it everywhere —
+      // same rule as the restore path. Unknown marker → retry later.
+      const seen = remote.seenMarker(stamp.wallet);
+      if (seen === null) return 'blocked';
+      if (seen) {
+        deps.log('keyvault: node has no copy of a vault this device has seen (before backup)');
+        return 'missing';
+      }
+    } else {
+      let remoteKeys: Keyring;
+      try {
+        remoteKeys = remote.open(owned.key, resp);
+      } catch (e) {
+        if (!stampStillCurrent(deps, stamp)) return 'stale';
+        deps.log('keyvault: remote vault unreadable under own key before backup', { err: (e as Error)?.message });
+        return 'unreadable';
+      }
+      // No await between the account check above and this write.
+      deps.log('keyvault: merged the remote vault before backup', remote.importKeys(remoteKeys));
+    }
+  }
+  // Gate AFTER the last await: the restore state may have changed while the
+  // wallet was signing / the remote was read.
+  if (!deps.canPublish()) return 'blocked';
+  // No await between these checks, the snapshot and sealing; `publish` is
+  // handed the blob synchronously, so it signs under the account checked here.
+  const snap = takeSnapshot(deps);
+  if (typeof snap === 'string') return snap;
+  const keyring = snap.keyring;
+  if (deps.isEmpty(keyring)) return 'empty';
   const sealed = deps.seal(owned.key, keyring);
   try {
     await deps.publish(sealed);
@@ -222,7 +341,11 @@ export async function runPublish<Sealed, Keyring>(deps: PublishDeps<Sealed, Keyr
     deps.log('keyvault: backup failed', { err: (e as Error)?.message });
     return 'failed';
   }
-  if (stampStillCurrent(deps, stamp)) deps.markSeen(stamp.wallet);
+  if (stampStillCurrent(deps, stamp)) {
+    deps.markSeen(stamp.wallet);
+    // Two-step export: only what the node accepted is committed (persisted).
+    deps.commit?.(keyring);
+  }
   return 'published';
 }
 
@@ -359,13 +482,20 @@ export type BackupNowResult =
   | 'blocked'
   | 'stale'
   | 'failed'
-  | 'unavailable';
+  | 'unavailable'
+  | 'unreadable'
+  | 'paused'
+  | 'missing';
 
 /** Default debounce between a keyring change and its publish. */
 export const BACKUP_DEBOUNCE_MS = 4_000;
 /** Automatic retries after a failed publish: 60 s, 5 min, 15 min, then stop. */
 export const FAIL_BACKOFF_MS: readonly number[] = [60_000, 300_000, 900_000];
 
+/**
+ * Controller dependencies. Every publish first RE-OPENS AND MERGES the remote
+ * vault through `fetchVault` / `open` / `importKeys` (see {@link runPublish}).
+ */
 export interface VaultControllerDeps<Resp, Sealed, Keyring>
   extends RestoreDeps<Resp, Keyring>,
     Omit<PublishDeps<Sealed, Keyring>, 'canPublish'> {
@@ -547,12 +677,17 @@ export function createVaultController<Resp, Sealed, Keyring>(
     }, debounceMs);
   }
 
-  /** Run one publish (caller guarantees none is in flight) and do the bookkeeping. */
-  function startPublish(): Promise<PublishOutcome> {
+  /**
+   * Run one publish (caller guarantees none is in flight) and do the
+   * bookkeeping. `overwrite`: the user confirmed replacing a vault our key
+   * cannot open or the node lacks — the only publish that skips the remote merge.
+   */
+  function startPublish(overwrite = false): Promise<PublishOutcome> {
+    const stamp = stampAccount(deps);
     const p = (async (): Promise<PublishOutcome> => {
       let outcome: PublishOutcome;
       try {
-        outcome = await runPublish({ ...deps, canPublish });
+        outcome = await runPublish({ ...deps, canPublish, remote: overwrite ? null : deps });
       } catch (e) {
         deps.log('keyvault: backup failed', { err: (e as Error)?.message });
         outcome = 'failed';
@@ -562,6 +697,12 @@ export function createVaultController<Resp, Sealed, Keyring>(
     publishing = p;
     void p.then((outcome) => {
       if (publishing === p) publishing = null;
+      // The remote became unreadable since our restore: block like a restore
+      // would (banner: Retry / Replace), for the account that ran the publish.
+      if ((outcome === 'unreadable' || outcome === 'missing') && stamp && stampStillCurrent(deps, stamp) && effectiveState() === 'done') {
+        setState('blocked', outcome, stamp);
+        pendingBackup = true;
+      }
       afterPublish(outcome);
     });
     return p;
@@ -603,7 +744,7 @@ export function createVaultController<Resp, Sealed, Keyring>(
   }
 
   /** Wait for any in-flight publish, then run exactly one. */
-  async function publishNow(forStamp?: AccountStamp): Promise<PublishOutcome> {
+  async function publishNow(forStamp?: AccountStamp, overwrite = false): Promise<PublishOutcome> {
     const stamp = forStamp ?? stampAccount(deps);
     while (publishing) {
       await publishing.catch(() => undefined);
@@ -613,7 +754,7 @@ export function createVaultController<Resp, Sealed, Keyring>(
     if (!stamp || !stampStillCurrent(deps, stamp)) return 'stale';
     if (!canPublish()) return 'blocked';
     cancelBackupTimer();
-    return startPublish();
+    return startPublish(overwrite);
   }
 
   async function backupNow(): Promise<BackupNowResult> {
@@ -635,10 +776,13 @@ export function createVaultController<Resp, Sealed, Keyring>(
     if (!stampStillCurrent(deps, stamp)) return 'stale';
     if (effectiveState() !== 'blocked') return 'blocked';
     deps.log('keyvault: user confirmed replacing the remote vault', { reason: blockReason });
+    // The user confirmed overwriting an UNREADABLE or MISSING remote vault:
+    // that publish skips the pre-seal re-read (it would block again).
+    const overwrite = blockReason === 'unreadable' || blockReason === 'missing';
     setState('done', null, stamp);
     pendingBackup = false;
     // publishNow re-checks `stamp` after waiting for an in-flight publish.
-    return publishNow(stamp);
+    return publishNow(stamp, overwrite);
   }
 
   function retry(): void {

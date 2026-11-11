@@ -18,7 +18,13 @@ import {
 } from '../lib/channelEncryption';
 import { ensureEncryptedChannelMembership } from '../lib/autoJoin';
 import { initialChannelInfoRetry, nextChannelInfoRetry } from '../lib/channelInfoRetry';
-import { buildEncryptedChannelMsg, decryptChannelMessage, coverChannelMembers, rotateChannelKey } from '../lib/channelCrypto';
+import {
+  buildEncryptedChannelMsg, decryptChannelMessage, coverChannelMembers, rotateChannelKey,
+  channelRekeying, channelKeyIssue,
+} from '../lib/channelCrypto';
+import { isPrivateRangeId, privateHintFor } from '../lib/privateCover';
+import { getWalletScope } from '../lib/walletScope';
+import { stillSameAccount } from '../lib/accountGuard';
 import type { DmDisplay } from '../lib/dmCrypto';
 import { MentionPopover } from '../components/MentionPopover';
 import { CommandPopover } from '../components/CommandPopover';
@@ -601,10 +607,14 @@ export const ChatView: Component<ChatViewProps> = (props) => {
   // removal happened while we (or all mods) were offline and no one has re-keyed yet.
   // Rotate to the floor (any member may; no-op once someone has). This is the
   // catch-up path that makes rotation robust to nobody being online at removal time.
+  //
+  // Gated on a usable record for THIS channel: `createResource` keeps the previous
+  // channel's record during a switch, and its floor/type must never drive a
+  // rotation of the newly opened channel.
   createEffect(() => {
-    if (!isPrivate() || !props.channelId) return;
+    if (!props.channelId || !channelRecordUsable({ allowRestricted: true }) || !isPrivate()) return;
     const floor = channelInfo()?.channel?.key_epoch_floor ?? 0;
-    if (floor > 0) void rotateChannelKey(props.channelId, floor);
+    if (floor > 0) void rotateChannelKey(props.channelId, floor, true);
   });
 
   // Whether the current viewer may post in this channel under the runtime
@@ -626,8 +636,11 @@ export const ChatView: Component<ChatViewProps> = (props) => {
 
   // P2: private channels are end-to-end encrypted. Only creator/mods may ESTABLISH
   // an epoch key (matches the node's group-key model); regular members fetch + wait.
+  // A private-range id (>= PRIVATE_CHANNEL_ID_FLOOR) is private whatever the
+  // node's record says (web 0.85.0 audit B1).
   const isPrivate = () =>
-    (channelInfo()?.channel?.channel_type ?? 0) === CHANNEL_TYPE_PRIVATE;
+    (props.channelId != null && isPrivateRangeId(props.channelId))
+    || (channelInfo()?.channel?.channel_type ?? 0) === CHANNEL_TYPE_PRIVATE;
 
   // P4: a channel's content is encrypted when the node flags `encryption_enabled`
   // (forced on for new public/ReadPublic channels) OR it is a private channel
@@ -636,7 +649,7 @@ export const ChatView: Component<ChatViewProps> = (props) => {
   // FAILS CLOSED while `channelInfo` hasn't resolved (see channelEncryption.ts) —
   // never plaintext-upload media just because the channel record isn't in yet.
   const isEncrypted = () =>
-    resolveIsEncrypted(channelInfo.state, channelInfo()?.channel, CHANNEL_TYPE_PRIVATE);
+    resolveIsEncrypted(channelInfo.state, channelInfo()?.channel, CHANNEL_TYPE_PRIVATE, props.channelId ?? undefined);
   // Belt-and-suspenders alongside the fail-closed `isEncrypted()` above: hold
   // the attach UI itself disabled until the channel record is in, so a user
   // can't even try to attach during the exact window `isEncrypted()` used to
@@ -665,6 +678,18 @@ export const ChatView: Component<ChatViewProps> = (props) => {
     )) return false;
     return ch!.channel_id === undefined || ch!.channel_id === props.channelId;
   };
+
+  // Channel type for the key-cover paths (web 0.85.0, verify-before-cover):
+  // `true`/`false` only from a usable record for THIS channel; `undefined`
+  // while it is loading/stale, which makes channelCrypto look the type up
+  // itself instead of covering a private channel as if it were public.
+  // (`isPrivate()` alone reads false while loading — fail-open for this use.)
+  const privateHint = (): boolean | undefined => props.channelId == null ? undefined : privateHintFor(
+    props.channelId,
+    channelRecordUsable({ allowRestricted: true }),
+    channelInfo()?.channel?.channel_type,
+    CHANNEL_TYPE_PRIVATE,
+  );
 
   // A failed channel fetch resolves to `null` and nothing else refetches it
   // (only `channel_members_changed` does), so with send now gated on a usable
@@ -709,6 +734,7 @@ export const ChatView: Component<ChatViewProps> = (props) => {
       info?.channel,
       CHANNEL_TYPE_PRIVATE,
       (info as { restricted?: boolean } | null | undefined)?.restricted,
+      cid,
     )) return;
     if (info!.channel!.channel_id !== undefined && info!.channel!.channel_id !== cid) return;
     void ensureEncryptedChannelMembership(cid, me, (id) => getClient().joinChannel(id));
@@ -735,7 +761,7 @@ export const ChatView: Component<ChatViewProps> = (props) => {
     const msgs = allMessages(); // track
     // Opportunistically wrap the current channel key to any member device that has
     // joined since (throttled, no-op if I don't hold the key yet).
-    void coverChannelMembers(props.channelId);
+    void coverChannelMembers(props.channelId, privateHint());
     const cur = untrack(() => chanDisplays());
     for (const msg of msgs) {
       const id = msg.msg_id;
@@ -784,6 +810,20 @@ export const ChatView: Component<ChatViewProps> = (props) => {
     }, 3000);
     onCleanup(() => clearInterval(timer));
   });
+
+  // Key-epoch state for THIS channel (module signals in channelCrypto, scoped to
+  // the active account and reset on a switch).
+  const keyRekeying = () => props.channelId != null && isEncrypted() && channelRekeying(props.channelId);
+  const KEY_ISSUE_TEXT = {
+    node: 'channel_key_issue_node',
+    binding: 'channel_key_issue_binding',
+    agree: 'channel_key_issue_agree',
+  } as const;
+  const keyIssueText = (): string | null => {
+    if (props.channelId == null || !isEncrypted()) return null;
+    const issue = channelKeyIssue(props.channelId);
+    return issue ? t(KEY_ISSUE_TEXT[issue]) : null;
+  };
 
   /** Display text for a message body — decrypted for encrypted channels, else plaintext. */
   const displayContent = (msg: any): string => {
@@ -1356,6 +1396,22 @@ export const ChatView: Component<ChatViewProps> = (props) => {
     } catch { /* surfaced by MediaUpload's own error path; paste is best-effort */ }
   };
 
+  /**
+   * Capture the sending account; the returned getter re-checks it (wallet,
+   * scope, signer) and returns the CURRENT client. Never post through a client
+   * captured before an await: after a switch it signs as another account.
+   */
+  const captureSendClient = () => {
+    const me = walletAddress();
+    const signer = getSigner();
+    return () => {
+      if (!stillSameAccount(me, walletAddress(), getWalletScope()) || getSigner() !== signer) {
+        throw new Error(t('chat_send_account_changed'));
+      }
+      return getClient();
+    };
+  };
+
   const handleSend = async () => {
     // Route to edit handler when in edit mode
     if (editingMsg()) { await handleEdit(); return; }
@@ -1378,7 +1434,9 @@ export const ChatView: Component<ChatViewProps> = (props) => {
     setSending(true);
     setSendError(null);
     try {
-      const client = getClient();
+      // The account is captured NOW; the client is re-read (and the account
+      // re-checked) only when posting, after the encryption awaits (audit N2).
+      const sendClient = captureSendClient();
       const options: any = {};
       if (replyTo()) options.replyTo = replyTo()!.msgId;
       if (atts.length > 0) options.attachments = atts;
@@ -1399,16 +1457,18 @@ export const ChatView: Component<ChatViewProps> = (props) => {
         const media = atts.map((a) => a.descriptor).filter((d): d is NonNullable<typeof d> => !!d);
         const built = await buildEncryptedChannelMsg(props.channelId, canEstablishKey(), text, {
           replyTo: options.replyTo, mentions: options.mentions, media,
-        }, encFloor());
-        if (built === 'waiting') {
-          setSendError(t('channel_waiting_for_key'));
+        }, encFloor(), privateHint());
+        if (built === 'waiting' || built === 'rekeying') {
+          // 'rekeying': a key epoch is being established and becomes usable once
+          // FINAL (~2 min after a rotation) — the banner below shows the state.
+          setSendError(t(built === 'rekeying' ? 'channel_rekeying' : 'channel_waiting_for_key'));
           setTimeout(() => setSendError(null), 6000);
           setSending(false);
           return; // keep the text so the user can retry once the key arrives
         }
-        await client.sendMessageEnvelope(built);
+        await sendClient().sendMessageEnvelope(built);
       } else {
-        await client.sendMessage(props.channelId, text, options);
+        await sendClient().sendMessage(props.channelId, text, options);
       }
 
       // Optimistic: add message locally for instant display.
@@ -1475,7 +1535,7 @@ export const ChatView: Component<ChatViewProps> = (props) => {
     origin: { channelId: number; msgId: string; author: string },
     command: string,
   ) => {
-    const client = getClient();
+    const sendClient = captureSendClient();
     // Same reason as handleSend: canEstablishKey()/encFloor() are wrong until
     // the channel record resolves. Also refuse a press whose origin is not the
     // channel on screen: the encryption/key decisions below are computed from
@@ -1486,14 +1546,14 @@ export const ChatView: Component<ChatViewProps> = (props) => {
     if (isEncrypted()) {
       const built = await buildEncryptedChannelMsg(origin.channelId, canEstablishKey(), command, {
         replyTo: origin.msgId, mentions: [origin.author], viaButton: true,
-      }, encFloor());
-      if (built === 'waiting') {
-        throw new Error(t('channel_waiting_for_key'));
+      }, encFloor(), privateHint());
+      if (built === 'waiting' || built === 'rekeying') {
+        throw new Error(t(built === 'rekeying' ? 'channel_rekeying' : 'channel_waiting_for_key'));
       }
-      await client.sendMessageEnvelope(built);
+      await sendClient().sendMessageEnvelope(built);
       return;
     }
-    await client.pressButton(origin, command);
+    await sendClient().pressButton(origin, command);
   };
 
   const handleReply = (msg: any) => {
@@ -1945,6 +2005,21 @@ export const ChatView: Component<ChatViewProps> = (props) => {
         <Show when={sendError()}>
           <div class="send-error-banner" onClick={() => setSendError(null)}>
             {sendError()}
+          </div>
+        </Show>
+
+        {/* Channel key state (node-arbitrated epochs): "re-keying…" while this
+            account establishes/adopts an epoch, else the last key problem. */}
+        <Show when={keyRekeying()}>
+          <div class="broadcast-banner" role="status" aria-live="polite">
+            <span class="broadcast-banner-icon" aria-hidden="true">🔒</span>
+            <span class="broadcast-banner-text">{t('channel_rekeying')}</span>
+          </div>
+        </Show>
+        <Show when={!keyRekeying() && keyIssueText()}>
+          <div class="broadcast-banner" role="status" aria-live="polite">
+            <span class="broadcast-banner-icon" aria-hidden="true">⚠️</span>
+            <span class="broadcast-banner-text">{keyIssueText()}</span>
           </div>
         </Show>
 
