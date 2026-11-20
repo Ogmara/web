@@ -24,6 +24,8 @@ import { createSignal } from 'solid-js';
 import { getSetting } from './settings';
 import { registerWalletSwitchReset } from './walletScope';
 import { splitHashRoute } from './hashQuery';
+import { permalinkFromHashRoute } from './permalinkRoute';
+import type { PermalinkTarget } from '@ogmara/sdk';
 
 export type ViewName =
   | 'chat'
@@ -48,9 +50,21 @@ export interface Route {
   view: ViewName;
   params: Record<string, string>;
   query: Record<string, string>;
+  /**
+   * The route parsed as a share link by the SDK's `parsePermalink` (spec 06
+   * §6.5), or null when it is not a well-formed chat / news / join permalink.
+   * Consumers read ids (`?msg=`, `?c=`, `?node=`, `inv=`) from HERE, never
+   * from the raw `query`, so a malformed or hostile link is ignored.
+   */
+  permalink: PermalinkTarget | null;
 }
 
 function parseHash(hash: string): Route {
+  const r = parseHashRoute(hash);
+  return { ...r, permalink: permalinkFromHashRoute(hash.replace(/^#\/?/, '')) };
+}
+
+function parseHashRoute(hash: string): Omit<Route, 'permalink'> {
   // Remove leading # and /
   const raw = hash.replace(/^#\/?/, '');
   // Path ends at the first `?`; each pair splits on its first `=`; a malformed
@@ -154,7 +168,8 @@ function sameRoute(a: Route, b: Route): boolean {
     if (kx.length !== Object.keys(y).length) return false;
     return kx.every((k) => Object.prototype.hasOwnProperty.call(y, k) && x[k] === y[k]);
   };
-  return eq(a.params, b.params) && eq(a.query, b.query);
+  return eq(a.params, b.params) && eq(a.query, b.query)
+    && JSON.stringify(a.permalink) === JSON.stringify(b.permalink);
 }
 
 // `parseHash` resolves a bare `#/chat` to the ACTIVE account's per-wallet
@@ -216,6 +231,11 @@ export function goBack(fallback: string = '/chat'): void {
 /** Get a route parameter. */
 export function routeParam(key: string): string | undefined {
   return route().params[key];
+}
+
+/** The current route's validated share-link target, if any (see `Route.permalink`). */
+export function routePermalink(): PermalinkTarget | null {
+  return route().permalink;
 }
 
 /** Get a query parameter. */

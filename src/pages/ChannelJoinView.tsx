@@ -23,7 +23,7 @@ import {
 import { t, currentLanguage } from '../i18n/init';
 import { getClient, getCurrentNodeUrl } from '../lib/api';
 import { authStatus, walletAddress } from '../lib/auth';
-import { navigate, queryParam } from '../lib/router';
+import { navigate, routePermalink } from '../lib/router';
 import { copyToClipboard } from '../lib/share';
 import { getSwitchGeneration } from '../lib/walletScope';
 import {
@@ -54,16 +54,27 @@ const hostLabel = (url: string): string => {
   try { return new URL(url).hostname; } catch { return url; }
 };
 
-/** The `?node=` host hint, decoded (the router already decoded once; legacy links double-encode). */
-const nodeHint = (): string => {
-  const raw = queryParam('node');
-  if (!raw) return '';
-  try { return decodeURIComponent(raw); } catch { return raw; }
+/**
+ * The join target parsed from the route by the SDK's `parsePermalink` (router
+ * `Route.permalink`, spec 06 §6.5) — null when the link is malformed or names
+ * another channel, in which case its `node` / `inv` are ignored entirely.
+ */
+const joinPermalink = (channelId: string) => {
+  const p = routePermalink();
+  return p && p.kind === 'join' && String(p.channelId) === channelId ? p : null;
 };
 
+/**
+ * The `?node=` host hint. UNTRUSTED: shape-checked by the parser only — every
+ * use goes through `validateNodeUrl()` before a fetch, and only its host is
+ * displayed (`hostLabel`). Legacy double-encoded hints are decoded by
+ * `permalinkFromHashRoute`.
+ */
+const nodeHint = (channelId: string): string => joinPermalink(channelId)?.node ?? '';
+
 /** Decode the personal invite link's `inv=` parameter. UNVERIFIED, display/attach only. */
-const linkInviteFromRoute = (): InviteCandidate | null => {
-  const raw = queryParam('inv');
+const linkInviteFromRoute = (channelId: string): InviteCandidate | null => {
+  const raw = joinPermalink(channelId)?.inv;
   if (!raw) return null;
   const bytes = decodeInviteFromUrl(raw);
   if (!bytes) return null;
@@ -92,7 +103,7 @@ export const ChannelJoinView: Component<ChannelJoinProps> = (props) => {
 
   const channelIdNum = () => parseInt(props.channelId, 10);
 
-  const linkInvite = createMemo(linkInviteFromRoute);
+  const linkInvite = createMemo(() => linkInviteFromRoute(props.channelId));
 
   // Keyed on the wallet too: the detail (private-channel visibility) is
   // per caller, and a preview fetched for a previous account must not stay on
@@ -131,7 +142,7 @@ export const ChannelJoinView: Component<ChannelJoinProps> = (props) => {
         // this wallet's pending invite (spec 05 §8.4 step 4).
         const cur = getCurrentNodeUrl();
         const usable = (h: string | undefined): h is string => !!h && !!validateNodeUrl(h) && h !== cur;
-        let hint = nodeHint();
+        let hint = nodeHint(id);
         if (!usable(hint)) {
           const li = linkInvite();
           hint = li && li.decoded.channelId === cid ? (li.decoded.anchorNode ?? '') : '';
@@ -391,7 +402,7 @@ export const ChannelJoinView: Component<ChannelJoinProps> = (props) => {
       } else {
         // On this node already. A `?node=` host hint re-federates to refresh
         // metadata + re-ensure the gossip subscription (best-effort).
-        const hint = nodeHint();
+        const hint = nodeHint(props.channelId);
         if (hint && validateNodeUrl(hint) && hint !== getCurrentNodeUrl()) {
           try { await client.federateChannel(cid, hint, { invite }); } catch { /* best-effort refresh */ }
           if (changed()) return;

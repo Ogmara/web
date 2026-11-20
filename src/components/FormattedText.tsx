@@ -14,6 +14,16 @@ import { getSetting } from '../lib/settings';
 import { MediaImage } from './MediaImage';
 import { openLightbox } from './ImageLightbox';
 import { safeAttachmentName } from '../lib/payload';
+import { permalinkFromUrl, routeForPermalink } from '../lib/permalinkRoute';
+
+/** This deployment's own app base (`origin` + path, no trailing `/`), so a
+ *  link copied from a self-hosted PWA's address bar opens in-app too. */
+const appBase = (): string | undefined => {
+  try {
+    const { origin, pathname } = window.location;
+    return /^https?:/.test(origin) ? `${origin}${pathname.replace(/\/(index\.html)?$/, '')}` : undefined;
+  } catch { return undefined; }
+};
 
 interface Props {
   content: string;
@@ -100,8 +110,16 @@ export const FormattedText: Component<Props> = (props) => {
               // Defense-in-depth: only allow http/https links
               const safe = seg.url.startsWith('http://') || seg.url.startsWith('https://');
               if (!safe) return <span>{seg.display}</span>;
-              // Check if this is an internal app link (same origin or ogmara.org with hash route)
-              const isInternal = (() => {
+              // Share links (permalinks) are parsed by the SDK and opened
+              // in-app via the canonical route rebuilt from the parsed ids —
+              // never from the raw link text (spec 06 §6.5).
+              const permalinkRoute = (() => {
+                const target = permalinkFromUrl(seg.url, appBase());
+                return target ? routeForPermalink(target) : null;
+              })();
+              // Any other same-origin / ogmara.org hash route (profile, search…)
+              // stays an in-app link as before.
+              const isInternal = permalinkRoute !== null || (() => {
                 try {
                   const u = new URL(seg.url);
                   const here = window.location;
@@ -116,6 +134,7 @@ export const FormattedText: Component<Props> = (props) => {
                   class="msg-link"
                   onClick={(e) => {
                     e.preventDefault();
+                    if (permalinkRoute) { navigate(permalinkRoute); return; }
                     const hash = new URL(seg.url).hash.replace('#', '');
                     navigate(hash);
                   }}

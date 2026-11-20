@@ -12,6 +12,10 @@
   -->
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'sha256-TIbeecLDQA1P6N7GWFGQ98O+4HyieI3SeHiouGv9e2Y='; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; media-src 'self' blob: https:; connect-src 'self' https: wss:; font-src 'self' data:; object-src 'none'; base-uri 'self'" />
   <meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content" />
+  <!-- Share links keep their target in the fragment, which browsers never send;
+       no-referrer also keeps the page URL itself out of outbound requests
+       (message-permalinks plan §8.4). -->
+  <meta name="referrer" content="no-referrer" />
   <meta name="description" content="Ogmara — Decentralized chat and news on Klever blockchain" />
   <meta name="theme-color" content="#1a1a2e" />
   <meta name="mobile-web-app-capable" content="yes" />

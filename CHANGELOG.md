@@ -5,6 +5,92 @@ All notable changes to the Ogmara web application will be documented in this fil
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.86.0] - 2026-11-20
+
+Message permalinks (spec 06 §6.5, `docs/planning/message-permalinks-plan.md`
+web phase). Requires `@ogmara/sdk` 0.71.0. Jumping to a message needs l2-node
+0.150.0+ (`around=` cursor); older nodes fall back to the newest page.
+
+### Added
+
+- **One-request jump to a shared message.** Opening `#/chat/<id>?msg=<hex>`
+  issues a single `getChannelMessages(id, { around, limit: 50 })`, centres the
+  target and highlights it (flash plus an accent bar that stays until the
+  user scrolls or taps in the message list or presses a key there, or 10 s). The view then becomes a detached
+  "jump window": scrolling up pages `before` (gated on `has_more_before`,
+  else `has_more`), scrolling down pages `after` (gated on `has_more_after`)
+  until it meets the live tail and merges back into the normal flow. While
+  detached, a "Viewing older messages · Jump to present ↓" banner is shown,
+  live messages are held back (counted on the banner, merged on return) and
+  the poll, read marker, auto-scroll and message-cache write are paused. The
+  rows the view held before the jump (live messages, unconfirmed sends,
+  loaded history) are held back too and restored on return, never dropped;
+  if the live buffer overflows its cap (1000) the newest page is refetched on
+  return. The channel is marked read only once the view rejoins the live end
+  (attach to the tail, jump to present, or a jump that fell back to the
+  newest page). An account change re-arms the jump — including the session
+  being restored after first render, so a permalink opened in a new tab jumps
+  as the signed-in user — and every jump response is re-checked against the
+  account that requested it. The banner's "N new" counts only messages that
+  arrived live while detached.
+  Sending from a jump window returns to the present first. Encrypted
+  channels decrypt the replaced window through the existing decrypt path.
+- **Distinct outcomes instead of one "Message not found" toast:**
+  `target_found: false` shows "This message isn't on your current node." with
+  the node picker inline (a switch reloads and retries the link); a node
+  without `around` support lands on the target only if it is in the newest
+  page, else says the node can't jump. A failed request is classified via
+  the channel record (plan §9): "You don't have access to this channel." (with
+  a Join button when the channel is public) vs "This channel no longer
+  exists."; anything else says the link couldn't be opened.
+- **News comment links** (`#/news/<post>?c=<comment>`): a Share button on
+  every comment, and opening such a link scrolls to and flashes the comment.
+- **Copy-link toast for private / encrypted channels:** "Link copied — only
+  members can open it" (plan §8.6).
+- `<meta name="referrer" content="no-referrer">` in `index.html` (plan §8.4).
+- New i18n keys in all 7 locales: `share_link_copied_members`,
+  `share_comment_link`, `permalink_jumping`, `permalink_viewing_older`,
+  `permalink_jump_present`, `permalink_jump_present_new`,
+  `permalink_not_on_node`, `permalink_try_other_node`,
+  `permalink_node_outdated`, `permalink_load_failed`, `permalink_no_access`,
+  `permalink_channel_gone`, `permalink_join_channel`.
+- Tests: `lib/share.test.ts`, `lib/permalinkRoute.test.ts`,
+  `lib/jumpWindow.test.ts`.
+
+### Changed
+
+- The 15 s poll drops its result when a jump started or the account changed
+  while it was in flight, so it can no longer append the newest rows into a
+  detached jump window (a silent gap that could reach the channel cache) or
+  land one account's page in another's view.
+- `lib/share.ts`: `buildChatShareUrl` / `buildNewsShareUrl` (now with an
+  optional comment id) / `buildChannelInviteUrl` are thin wrappers over the
+  SDK's `buildPermalink`; `SHARE_BASE` stays the one constant self-hosters
+  patch, and is accepted on the parse side too (`SHARE_PARSE_OPTIONS`). An
+  invite host hint the shared parser would reject is now dropped instead of
+  emitted; channel ids must be canonical positive integers.
+- Every inbound link goes through the SDK's `parsePermalink`
+  (`lib/permalinkRoute.ts`): the router exposes the parsed target as
+  `Route.permalink` and the chat `?msg=`, news `?c=` and join `?node=` /
+  `inv=` are read only from it, so a malformed or hostile link is ignored
+  silently. Ogmara links inside messages are parsed the same way and opened
+  in-app via the canonical route rebuilt from the parsed ids. The join page
+  keeps its `validateNodeUrl` gate and shows only the hint's host; legacy
+  double-encoded `?node=` hints still resolve.
+
+### Known limitations
+
+- On a node that omits `has_more_after`, forward paging from a jump window
+  infers the tail from a short `after` page. A short page that is not really
+  the tail makes the window re-attach early, and the newest page fills in
+  above a gap until the channel is reopened. Nodes 0.150.0+ send the exact
+  flag, so this only affects jumps that land via older nodes' fallback.
+
+### Removed
+
+- The deep-link pagination loop (`MAX_DEEPLINK_PAGINATES`) and the
+  `share_link_unavailable` ("Message not found") string.
+
 ## [0.85.0] - 2026-11-03
 
 Private-channel "verify before cover" (protocol §3.9.2, spec 05 §8.4 item 5)
