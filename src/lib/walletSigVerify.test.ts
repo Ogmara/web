@@ -7,7 +7,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import * as ed from '@noble/ed25519';
-import { keccak_256 } from '@noble/hashes/sha3';
+import { keccak_256 } from '@noble/hashes/sha3.js';
 import { WalletSigner, normalizeWalletSig, addressToPubkey } from '@ogmara/sdk';
 import { kleverSignedBytes, verifyWalletSig, type WalletSigCrypto } from './walletSigVerify.ts';
 

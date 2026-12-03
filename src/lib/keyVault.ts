@@ -33,7 +33,7 @@
  */
 import { createSignal } from 'solid-js';
 import * as ed from '@noble/ed25519';
-import { keccak_256 } from '@noble/hashes/sha3';
+import { keccak_256 } from '@noble/hashes/sha3.js';
 import {
   deriveVaultBackupKey,
   sealKeyVault,

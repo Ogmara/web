@@ -13,8 +13,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import * as ed from '@noble/ed25519';
-import { keccak_256 } from '@noble/hashes/sha3';
-import { sha512 } from '@noble/hashes/sha512';
+import { keccak_256 } from '@noble/hashes/sha3.js';
+import { sha512 } from '@noble/hashes/sha2.js';
 import {
   WalletSigner,
   normalizeWalletSig,
