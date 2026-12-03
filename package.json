@@ -1,6 +1,6 @@
 {
   "name": "@ogmara/web",
-  "version": "0.86.0",
+  "version": "0.86.1",
   "private": true,
   "description": "Ogmara web application — decentralized chat and news PWA",
   "scripts": {
@@ -17,7 +17,7 @@
     "@noble/hashes": "^1.8.0",
     "@ogmara/sdk": "file:../sdk-js",
     "@thisbeyond/solid-dnd": "^0.7.5",
-    "i18next": "^25.2.0",
+    "i18next": "^26.7.2",
     "solid-js": "^1.9.17"
   },
   "devDependencies": {

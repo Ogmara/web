@@ -5,6 +5,16 @@ All notable changes to the Ogmara web application will be documented in this fil
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.86.1] - 2026-12-03
+
+### Security
+
+- **`i18next` 25.10.10 → 26.7.2** (GHSA-6jcc-5g8w-32mx: `deepExtend` recursed
+  into inherited built-ins, allowing corruption of shared built-in objects,
+  DoS). Runtime dependency, shipped in the app bundle. Every 25.x release is
+  affected, so this is the 26.x major; web uses none of the options 26.0.0
+  removed, and the version now matches desktop (`^26.7.2`). `npm audit`: 0.
+
 ## [0.86.0] - 2026-11-20
 
 Message permalinks (spec 06 §6.5, `docs/planning/message-permalinks-plan.md`
