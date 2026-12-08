@@ -314,7 +314,11 @@ test('paused backup: the banner shows the paused kinds, never offers Replace for
   const kv = readFileSync(new URL('./keyVault.ts', import.meta.url), 'utf8');
   assert.match(src, /case 'too-large': return t\('keyvault_too_large_body'\);/);
   assert.match(src, /case 'overflow': return t\('keyvault_overflow_body'\);/);
-  assert.match(src, /<Show when=\{!isMismatch\(\) && !isPaused\(\)\}>/);
+  // The v1 Replace is never offered for paused kinds, a mismatch, or any v2 issue
+  // (v2 has its own two-confirm Replace, web 0.88.0).
+  assert.match(src, /<Show when=\{!isMismatch\(\) && !isPaused\(\) && !v2Kind\(\)\}>/);
+  assert.match(src, /window\.confirm\(t\('keyvault_v2_replace_confirm1'\)\)[\s\S]{0,120}window\.confirm\(t\('keyvault_v2_replace_confirm2'\)\)/);
+  assert.match(src, /<Show when=\{v2Kind\(\) === 'v2-unreadable' \|\| v2Kind\(\) === 'v2-missing'\}>/, 'v2 Replace never from needs_update');
   const prune = src.slice(src.indexOf('const handlePrune'));
   const acct = prune.indexOf('keyVaultAccount()');
   const preview = prune.indexOf('previewKeyVaultPrune()');

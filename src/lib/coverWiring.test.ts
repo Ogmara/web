@@ -150,8 +150,23 @@ test('device registration never falls back to a device-signed claim and never re
 });
 
 test('own enc key is re-bound when not wallet-bound (policy wired)', () => {
-  assert.match(deviceEnc, /bindingAction\(\{ registryHasCurrentKey, registryBound, markerSet, external: isExternalWallet\(\) \}\)/);
+  assert.match(deviceEnc, /bindingAction\(\{ registryHasCurrentKey, registryBound, markerSet, external: isExternalWallet\(\), needsKem \}\)/);
   assert.match(deviceEnc, /verifyEncKeyBinding\(mine, walletAddress, network\)/);
+  // web 0.88.0: the KEM key is checked against our OWN seed; a different bound
+  // KEM key for our enc_pub is never re-published over (clients §8.2).
+  const ens = fnBody(deviceEnc, 'export async function ensureDeviceEncBinding');
+  assert.match(ens, /verifyEncKeyKem\(mine, walletAddress, network\)/);
+  // Our enc_pub carrying ANOTHER wallet-signed KEM key = a lost seed: full device-key rotation (audit C2).
+  assert.match(ens, /if \(kemConflict\) \{[\s\S]{0,500}rotateDeviceKeys\(walletAddress, stillOurs, 'kem_conflict', kp\.privateKey\)/);
+  // A node's enc_key_revoked alone never rotates: a second node must confirm it (audit C1).
+  assert.match(ens, /if \(await revokeConfirmedByPeer\(walletAddress, envelope, stillOurs\)\) \{\s*if \(\(await rotateDeviceKeys\(walletAddress, stillOurs, 'enc_key_revoked', kp\.privateKey\)\) !== 'skipped'\)/);
+  const rot = fnBody(deviceEnc, 'async function rotateDeviceKeys');
+  assert.ok(rot.indexOf('await retireDeviceKeysAt(') < rot.indexOf('scopedSet(ROTATED_KEY'), 'the latch is set only after the retire succeeded');
+  // audit C-R3-1: compare-and-swap on the judged key; another rotation won → nothing touched, no latch.
+  assert.match(rot, /retireDeviceKeysAt\(encSlot, kemSlot, now, bytesToHex\(judgedEnc\)\)/);
+  assert.ok(rot.indexOf("if (r === 'changed')") < rot.indexOf('scopedSet(ROTATED_KEY'));
+  assert.match(ens, /const needsRebind = registryHasCurrentKey && \(!registryBound \|\| needsKem\);/);
+  assert.match(ens, /kemPubHex: kem\?\.kemPubHex/);
 });
 
 test('rotation: no-op for a channel that may not rotate (before any await), floor-throttled, verified base, always verifies', () => {
@@ -240,7 +255,10 @@ test('keyring adoption: generation-bound puts, node-served keys epoch-bound and 
   assert.match(crypto, /const channelKeys = new ChannelKeys\(notifyKeyringChanged, getSwitchGeneration\);/);
   const f = fnBody(crypto, 'async function fetchChannelKey');
   const accept = f.indexOf('acceptFetchedEnvelope(requested ?? -1, env.epoch)');
-  assert.ok(accept > 0 && accept < f.indexOf('unwrapConvKey('), 'an envelope for another epoch is refused before unwrapping');
+  assert.ok(accept > 0 && accept < f.indexOf('unwrapForThisDevice('), 'an envelope for another epoch is refused before unwrapping');
+  // web 0.88.0: hybrid wraps open with the KEM seed (retired keys as fallback),
+  // bound to OUR device id and the envelope's epoch
+  assert.match(f, /\{ keyScope: scope, scopeKind: KeyScopeKind\.Channel, epoch: ep, deviceId: ctx\.deviceId \}/);
   assert.match(f, /\{ source: 'fetch', pair, verified: true, maxEpoch, generation: genOf\(guard\) \}/);
   assert.match(f, /\{ source: 'legacy', maxEpoch, generation: genOf\(guard\) \}/);
   // every fetch caller passes the node-highest + 256 ceiling

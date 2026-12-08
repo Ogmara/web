@@ -332,6 +332,11 @@ export interface CoverTarget {
   deviceId: string;
   encPub: string;
   createdAt: number;
+  /**
+   * The device's X-Wing key, set ONLY when `verifyEncKeyKem` returned `bound`
+   * for this row (web 0.88.0): the wrap is then hybrid v2.
+   */
+  kemPub?: Uint8Array;
 }
 
 /** Everything `resolveCoverTargets` needs from the outside world (injected for tests). */
@@ -364,6 +369,12 @@ export interface CoverDeps {
   ) => Promise<FilterVerifiedMembersResult>;
   /** SDK `verifyEncKeyBinding`. */
   verifyBinding: (record: DeviceEncKeyRecord, wallet: string, network: string) => Promise<EncKeyBindingVerdict>;
+  /**
+   * The row's verified X-Wing key (`verifyEncKeyKem` → `bound` for exactly
+   * this row), or `undefined`. Asked only for the rows that are wrapped to.
+   * Absent = no KEM keys (classic only).
+   */
+  kemPubOf?: (record: DeviceEncKeyRecord, wallet: string, network: string) => Promise<Uint8Array | undefined>;
   /** Devices already covered for the current epoch — skipped before any verification work (W2). */
   isDone?: (t: CoverTarget) => boolean;
 }
@@ -377,7 +388,7 @@ export interface CoverResolution {
 
 const targetKeyOf = (t: { target: string; deviceId: string }) => `${t.target}:${(t.deviceId ?? '').toLowerCase()}`;
 
-interface Row { t: CoverTarget; bound: boolean; ts: number }
+interface Row { t: CoverTarget; bound: boolean; ts: number; rec: DeviceEncKeyRecord }
 
 /**
  * One wrap per `(member, device)`, chosen deterministically: a bound row
@@ -385,7 +396,7 @@ interface Row { t: CoverTarget; bound: boolean; ts: number }
  * B2), then the newest signed `ts`, then the newest `created_at`, then the
  * lexicographically larger enc_pub.
  */
-function dedupe(rows: Row[]): CoverTarget[] {
+function dedupe(rows: Row[]): Row[] {
   const better = (a: Row, b: Row): boolean => {
     if (a.bound !== b.bound) return a.bound;
     if (a.ts !== b.ts) return a.ts > b.ts;
@@ -398,13 +409,25 @@ function dedupe(rows: Row[]): CoverTarget[] {
     const prev = byDevice.get(k);
     if (!prev || better(r, prev)) byDevice.set(k, r);
   }
-  return [...byDevice.values()].map((r) => r.t);
+  return [...byDevice.values()];
+}
+
+/** The deduped rows as targets, each with its verified KEM key (if any). */
+async function withKem(rows: Row[], network: string, deps: CoverDeps): Promise<CoverTarget[]> {
+  const out: CoverTarget[] = [];
+  for (const r of dedupe(rows)) {
+    const kemPub = deps.kemPubOf ? await deps.kemPubOf(r.rec, r.t.target, network) : undefined;
+    deps.guard('kem key');
+    out.push(kemPub ? { ...r.t, kemPub } : r.t);
+  }
+  return out;
 }
 
 const toRow = (wallet: string, k: DeviceEncKeyRecord, bound: boolean): Row => ({
   t: { target: wallet, deviceId: k.device_id, encPub: k.enc_pub, createdAt: k.created_at ?? 0 },
   bound,
   ts: isTs(k.ts) ? k.ts : 0,
+  rec: k,
 });
 
 /** Summarize rejection reasons for the dev trace (counts only, bounded; never addresses). */
@@ -587,7 +610,7 @@ export async function resolveCoverTargets(
       const keys = await uncoveredRows(m, deps);
       for (const k of keys ?? []) rows.push(toRow(m, k, k.bound === true));
     }
-    return { targets: dedupe(rows), incomplete: false };
+    return { targets: await withKem(rows, network, deps), incomplete: false };
   }
 
   // --- PRIVATE: compute what is still missing FIRST, then verify only those wallets ---
@@ -624,7 +647,7 @@ export async function resolveCoverTargets(
     // The member's own client re-binds on its next connect (deviceEnc.ts).
     log('pchan cover: enc keys NOT wrapped (no valid wallet binding)', { channelId, unbound, invalid });
   }
-  return { targets: dedupe(rows), incomplete };
+  return { targets: await withKem(rows, network, deps), incomplete };
 }
 
 /**
@@ -639,13 +662,16 @@ export async function resolveCoverTargets(
 export async function publishEach<T, E>(
   items: readonly T[],
   guard: Guard,
-  build: (item: T) => Promise<E>,
+  build: (item: T) => Promise<E | null>,
   send: (envelope: E) => Promise<void>,
   done: (item: T) => void,
 ): Promise<void> {
   for (const item of items) {
     guard('wrap');
     const envelope = await build(item);
+    // `null`: this target can't be wrapped to now (e.g. it needs an app
+    // update, web 0.88.0) — skipped, not recorded as done, the loop goes on.
+    if (envelope === null) continue;
     guard('publish');
     await send(envelope);
     guard('publish');

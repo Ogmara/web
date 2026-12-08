@@ -18,8 +18,12 @@ const KEY_MODE = 'mode';
 const KEY_SALT = 'salt';
 const KEY_VERSION = 'vault_version';
 
-/** Current vault format version. Increment when changing storage format. */
-const VAULT_VERSION = 1;
+/**
+ * Current vault format version. Increment when changing storage format.
+ * 2 (web 0.88.0): adds the per-account `device_kem_seed::<address>` slot. No
+ * existing entry changes; the seed is minted lazily per account.
+ */
+const VAULT_VERSION = 2;
 
 type VaultMode = 'raw' | 'encrypted';
 
@@ -57,6 +61,41 @@ async function dbPut(key: string, value: unknown): Promise<void> {
     tx.objectStore(STORE_NAME).put(value, key);
     tx.oncomplete = () => { db.close(); resolve(); };
     tx.onerror = () => { db.close(); reject(tx.error); };
+  });
+}
+
+/**
+ * Get-or-put in ONE readwrite transaction (web 0.88.0, audit C2): two tabs
+ * minting at once must end up with the SAME value. Separate get / put
+ * transactions let both pass their checks and the later put overwrite the
+ * first tab's live secret. Returns what is stored after the transaction.
+ */
+async function dbGetOrPut(key: string, value: string): Promise<string> {
+  const db = await openDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE_NAME, 'readwrite');
+    const store = tx.objectStore(STORE_NAME);
+    let result = value;
+    const get = store.get(key);
+    get.onsuccess = () => {
+      if (typeof get.result === 'string' && get.result.length > 0) result = get.result;
+      else store.put(value, key);
+    };
+    tx.oncomplete = () => { db.close(); resolve(result); };
+    tx.onerror = () => { db.close(); reject(tx.error); };
+    tx.onabort = () => { db.close(); reject(tx.error); };
+  });
+}
+
+/** Every value whose key starts with `prefix`, in key order. */
+async function dbGetByPrefix(prefix: string): Promise<string[]> {
+  const db = await openDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE_NAME, 'readonly');
+    const req = tx.objectStore(STORE_NAME).getAll(IDBKeyRange.bound(prefix, `${prefix}\uffff`));
+    req.onsuccess = () => resolve((req.result as unknown[]).filter((v): v is string => typeof v === 'string'));
+    req.onerror = () => { db.close(); reject(req.error); };
+    tx.oncomplete = () => db.close();
   });
 }
 
@@ -152,8 +191,13 @@ async function runVaultMigrations(): Promise<void> {
     if (mode) {
       await dbPut(KEY_VERSION, VAULT_VERSION);
     }
+    return;
   }
-  // Future migrations: if (version === 1) { migrate to v2; }
+  if (version === 1) {
+    // 1 → 2: the KEM seed slot is new and per account; nothing to move (there
+    // is no device-global seed to adopt — one was never written).
+    await dbPut(KEY_VERSION, 2);
+  }
 }
 
 /** Initialize vault on app startup. Returns wallet address or null. */
@@ -286,6 +330,10 @@ const KEY_DEVICE_ENC_PRIVATE = 'device_enc_private_key';
  */
 /** Marker so the legacy secret is adopted by exactly one wallet, ever. */
 const LEGACY_ENC_ADOPTED = 'device_enc_private_key.adopted';
+/** Suffix of the per-slot marker `retireDeviceKeysAt` sets: never adopt the legacy secret into it. */
+const NO_LEGACY_ADOPT = '.no_legacy_adopt';
+/** Infix of an archived (revoked) device secret: `<slot>.retired.<ts>`. */
+const RETIRED = '.retired.';
 
 function encSlot(): string {
   const addr = getWalletScope();
@@ -310,6 +358,9 @@ export async function encVaultGet(): Promise<Uint8Array | null> {
   // runs — that wallet is the one whose published enc_pub it already is.
   const legacyAdopted = await dbGet<string>(LEGACY_ENC_ADOPTED);
   if (legacyAdopted) return null;
+  // A slot emptied by `retireDeviceKeysAt` mints a fresh key: the legacy
+  // secret may be another account's identity, never a replacement.
+  if (await dbGet<string>(`${slot}${NO_LEGACY_ADOPT}`)) return null;
   const legacy = await dbGet<string>(KEY_DEVICE_ENC_PRIVATE);
   if (!legacy) return null;
   await dbPut(slot, legacy);
@@ -317,6 +368,12 @@ export async function encVaultGet(): Promise<Uint8Array | null> {
   return hexToBytes(legacy);
 }
 
+
+/** The enc secret stored in an EXPLICIT slot (captured before an await), or null. */
+export async function encVaultGetAt(slot: string): Promise<Uint8Array | null> {
+  const hex = await dbGet<string>(slot);
+  return typeof hex === 'string' && /^[0-9a-f]{64}$/i.test(hex) ? hexToBytes(hex) : null;
+}
 
 /** The slot name for the active wallet, so callers can capture it once. */
 export function encSlotName(): string {
@@ -337,11 +394,11 @@ export function encSlotName(): string {
  * moved under us.
  */
 export async function encVaultStoreAt(slot: string, secret: Uint8Array): Promise<void> {
-  const existing = await dbGet<string>(slot);
-  if (existing) {
+  // One transaction: a concurrent mint (another tab) can't interleave.
+  const stored = await dbGetOrPut(slot, bytesToHex(secret));
+  if (stored !== bytesToHex(secret)) {
     throw new Error('refusing to overwrite an existing device encryption key');
   }
-  await dbPut(slot, bytesToHex(secret));
 }
 
 /** Persist this wallet's X25519 encryption secret (32 bytes). */
@@ -349,9 +406,112 @@ export async function encVaultStore(secret: Uint8Array): Promise<void> {
   await encVaultStoreAt(encSlot(), secret);
 }
 
-/** Wipe this wallet's encryption secret (whole-DB wipe also drops it). */
+/**
+ * Wipe this wallet's encryption secret AND its KEM seed (clients §8.2: the
+ * seed is deleted only together with the device encryption key). A whole-DB
+ * wipe also drops both.
+ */
 export async function encVaultWipe(): Promise<void> {
   await dbDelete(encSlot());
+  const kem = kemSlotName();
+  if (kem) await dbDelete(kem);
+}
+
+// --- Device KEM seed (X-Wing, post-quantum — protocol §2.4, clients §8.2) ---
+//
+// A random 32-byte X-Wing seed per (account, browser), next to the X25519
+// encryption secret. Never derived from the wallet key, never shared between
+// accounts, never put in the key vault, and never in a device-global slot:
+// with no wallet in scope there is no slot at all. Deleted only together with
+// the account's encryption secret (`encVaultWipe`).
+const KEY_DEVICE_KEM_SEED = 'device_kem_seed';
+
+/** The KEM seed's slot for the ACTIVE wallet, or null when no wallet is active. */
+export function kemSlotName(): string | null {
+  const addr = getWalletScope();
+  return addr ? `${KEY_DEVICE_KEM_SEED}::${addr}` : null;
+}
+
+/** The 32-byte seed stored in `slot`, or null (absent or not 64 hex chars). */
+export async function kemVaultGetAt(slot: string): Promise<Uint8Array | null> {
+  const hex = await dbGet<string>(slot);
+  return typeof hex === 'string' && /^[0-9a-f]{64}$/.test(hex) ? hexToBytes(hex) : null;
+}
+
+/**
+ * Persist a KEM seed into an EXPLICIT slot (captured before any await, like
+ * `encVaultStoreAt`). Refuses to overwrite a slot that holds anything, and
+ * reads the value back before returning: a seed is only used once it is on
+ * disk, so a wrap made to its `kem_pub` can always be opened later.
+ */
+export async function kemVaultGetOrPutAt(slot: string, seed: Uint8Array): Promise<Uint8Array> {
+  if (seed.length !== 32) throw new Error('KEM seed must be 32 bytes');
+  // One readwrite transaction (audit C2): two tabs minting at once both get
+  // the seed that is on disk, never their own unsaved one.
+  const stored = await dbGetOrPut(slot, bytesToHex(seed));
+  if (!/^[0-9a-f]{64}$/.test(stored)) throw new Error('stored device KEM key is malformed');
+  const back = await dbGet<string>(slot);
+  if (back !== stored) throw new Error('device KEM key did not persist');
+  return hexToBytes(stored);
+}
+
+/**
+ * Retire this wallet's device encryption secret and KEM seed (the node
+ * refused our key as revoked, `enc_key_revoked`: only a NEW key can be bound).
+ * Wallet-safety: nothing is deleted before a copy exists. Each secret is
+ * COPIED to `<slot>.retired.<ts>`, read back, and only then removed from the
+ * live slot, so the next call mints fresh keys. The retired copies stay in
+ * IndexedDB (wraps made to them may still need opening) and go with a
+ * whole-vault wipe. `encSlot` / `kemSlot` are captured by the caller before
+ * any await; `expectedEncHex` is the enc secret that was judged (compare-and-
+ * swap: `'changed'` = someone else rotated first, nothing was touched).
+ */
+export async function retireDeviceKeysAt(
+  encSlotName_: string, kemSlot: string | null, ts: number, expectedEncHex: string,
+): Promise<'retired' | 'changed'> {
+  // ONE readwrite transaction (audit C-R3-1): read, compare, archive and
+  // delete both secrets atomically. IndexedDB serializes readwrite
+  // transactions on a store, so a concurrent rotation (another tab, another
+  // connect path) either completed first — then the live enc key is no
+  // longer the one judged revoked / conflicting and nothing is touched
+  // ('changed') — or runs after us. Never a fresh key deleted unarchived.
+  const db = await openDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE_NAME, 'readwrite');
+    const store = tx.objectStore(STORE_NAME);
+    let outcome: 'retired' | 'changed' = 'changed';
+    const encReq = store.get(encSlotName_);
+    encReq.onsuccess = () => {
+      if (encReq.result !== expectedEncHex) return; // already rotated elsewhere
+      const kemReq = kemSlot ? store.get(kemSlot) : null;
+      const finish = (kemVal: unknown) => {
+        store.put(expectedEncHex, `${encSlotName_}${RETIRED}${ts}`);
+        if (kemSlot && typeof kemVal === 'string') store.put(kemVal, `${kemSlot}${RETIRED}${ts}`);
+        store.put('1', `${encSlotName_}${NO_LEGACY_ADOPT}`);
+        store.delete(encSlotName_);
+        if (kemSlot && typeof kemVal === 'string') store.delete(kemSlot);
+        outcome = 'retired';
+      };
+      if (kemReq) kemReq.onsuccess = () => finish(kemReq.result);
+      else finish(undefined);
+    };
+    tx.oncomplete = () => { db.close(); resolve(outcome); };
+    tx.onerror = () => { db.close(); reject(tx.error); };
+    tx.onabort = () => { db.close(); reject(tx.error); };
+  });
+}
+
+/**
+ * This wallet's RETIRED device secrets (audit C1): wraps made to a key before
+ * it was revoked must stay openable, so a failed unwrap tries these. Newest
+ * last; bounded by the rotation rate (at most one per account per day).
+ */
+export async function retiredDeviceKeys(): Promise<{ encPrivs: Uint8Array[]; kemSeeds: Uint8Array[] }> {
+  const ok = (h: string) => /^[0-9a-f]{64}$/i.test(h);
+  const enc = (await dbGetByPrefix(`${encSlot()}${RETIRED}`)).filter(ok).map(hexToBytes);
+  const kemSlot = kemSlotName();
+  const kem = kemSlot ? (await dbGetByPrefix(`${kemSlot}${RETIRED}`)).filter(ok).map(hexToBytes) : [];
+  return { encPrivs: enc, kemSeeds: kem };
 }
 
 /** One-time migration for users created before the device slot existed: their

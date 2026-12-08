@@ -20,7 +20,7 @@ import { ensureEncryptedChannelMembership } from '../lib/autoJoin';
 import { initialChannelInfoRetry, nextChannelInfoRetry } from '../lib/channelInfoRetry';
 import {
   buildEncryptedChannelMsg, decryptChannelMessage, coverChannelMembers, rotateChannelKey,
-  channelRekeying, channelKeyIssue,
+  channelRekeying, channelKeyIssue, channelDevicesNeedingUpdate,
 } from '../lib/channelCrypto';
 import { isPrivateRangeId, privateHintFor } from '../lib/privateCover';
 import { getWalletScope } from '../lib/walletScope';
@@ -883,6 +883,9 @@ export const ChatView: Component<ChatViewProps> = (props) => {
     node: 'channel_key_issue_node',
     binding: 'channel_key_issue_binding',
     agree: 'channel_key_issue_agree',
+    pq_mismatch: 'pq_node_mismatch',
+    pq_node_update: 'pq_node_needs_update',
+    pq_required: 'pq_wrap_refused',
   } as const;
   const keyIssueText = (): string | null => {
     if (props.channelId == null || !isEncrypted()) return null;
@@ -2425,6 +2428,19 @@ export const ChatView: Component<ChatViewProps> = (props) => {
           <div class="broadcast-banner" role="status" aria-live="polite">
             <span class="broadcast-banner-icon" aria-hidden="true">⚠️</span>
             <span class="broadcast-banner-text">{keyIssueText()}</span>
+          </div>
+        </Show>
+        {/* Devices that can't take the channel key until they update (protocol §8.1.6). */}
+        <Show when={props.channelId != null && isEncrypted() && channelDevicesNeedingUpdate(props.channelId).members > 0}>
+          <div class="broadcast-banner" role="status">
+            <span class="broadcast-banner-icon" aria-hidden="true">⚠️</span>
+            <span class="broadcast-banner-text">{t('channel_member_devices_need_update', { count: channelDevicesNeedingUpdate(props.channelId!).members })}</span>
+          </div>
+        </Show>
+        <Show when={props.channelId != null && isEncrypted() && channelDevicesNeedingUpdate(props.channelId).mine > 0}>
+          <div class="broadcast-banner" role="status">
+            <span class="broadcast-banner-icon" aria-hidden="true">⚠️</span>
+            <span class="broadcast-banner-text">{t('channel_own_devices_need_update', { count: channelDevicesNeedingUpdate(props.channelId!).mine })}</span>
           </div>
         </Show>
 

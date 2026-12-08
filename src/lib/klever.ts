@@ -10,7 +10,7 @@
  */
 
 import { createSignal } from 'solid-js';
-import { getSetting, setSetting } from './settings';
+import { getSetting } from './settings';
 import { getClient } from './api';
 import { vaultGetSigner } from './vault';
 
@@ -85,9 +85,8 @@ export function resolveNetworkReadyFallback(): void {
 /** Set the Klever network provider URLs (called after fetching node stats). */
 export function setKleverNetwork(network: string): void {
   currentNetwork = network;
-  // Persist so the NEXT cold load's SC node discovery targets this network
-  // before any node has been reached.
-  setSetting('kleverNetwork', network === 'testnet' ? 'testnet' : 'mainnet');
+  // Persisting is NOT done here (web 0.88.0): the configured network is
+  // pinned by `decideNodeNetwork` (clientNetwork.ts) and never follows a node.
   if (network === 'testnet') {
     kleverProvider = {
       api: 'https://api.testnet.klever.org',

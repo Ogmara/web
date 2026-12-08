@@ -21,6 +21,14 @@ export interface BindingState {
   markerSet: boolean;
   /** Extension / K5 wallet: signing the binding opens a wallet prompt. */
   external: boolean;
+  /**
+   * The node takes v2 bindings (`pq_kem_v1`) but our wallet-bound row does not
+   * carry OUR verified KEM key (web 0.88.0, clients §8.2): publish a v2
+   * binding of the same `enc_pub`. Never set for a row whose bound KEM key
+   * differs from ours (a different `kem_pub` is never published for one
+   * `enc_pub`).
+   */
+  needsKem?: boolean;
 }
 
 export type BindingAction =
@@ -38,7 +46,7 @@ export type BindingAction =
 
 export function bindingAction(s: BindingState): BindingAction {
   if (!s.registryHasCurrentKey || !s.markerSet) return 'publish'; // existing behaviour
-  if (s.registryBound) return 'skip';
+  if (s.registryBound) return s.needsKem ? 'publish' : 'skip';
   // Registry has our key and the marker is set, but the row is not wallet-bound.
   return s.external ? 'rebind-needs-prompt' : 'publish';
 }
@@ -135,7 +143,10 @@ export type RebindGate = 'proceed' | 'skip-external' | 'skip-old-node' | 'skip-b
 export function rebindGate(s: {
   fromRequest: boolean;
   external: boolean;
-  /** Our current row is listed but not wallet-bound. */
+  /**
+   * Our current row is listed but not wallet-bound, or (web 0.88.0) bound
+   * without our KEM key: either is a re-bind of a listed row.
+   */
   needsRebind: boolean;
   nodeSupports: boolean;
   state: RebindState | null;

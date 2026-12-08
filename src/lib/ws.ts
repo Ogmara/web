@@ -6,8 +6,9 @@
  */
 
 import { createSignal } from 'solid-js';
-import { subscribe, type WsSubscription, type WsEvent, type WalletSigner } from '@ogmara/sdk';
+import { subscribe, NetworkMismatchError, type WsSubscription, type WsEvent, type WalletSigner } from '@ogmara/sdk';
 import { getCurrentNodeUrl } from './api';
+import { expectedNetwork } from './clientNetwork';
 
 type EventHandler = (event: WsEvent) => void;
 
@@ -28,6 +29,12 @@ export function initWs(signer?: WalletSigner): void {
   subscription = subscribe({
     nodeUrl,
     signer,
+    // Pinned configured network (web 0.88.0): a node on another one is
+    // refused before anything is signed, and the subscription closes.
+    expectedNetwork: expectedNetwork(),
+    onError: (e: Error) => {
+      if (e instanceof NetworkMismatchError) console.warn('[ws] node is on another network — not connected');
+    },
     subscribeDm: !!signer,
     autoReconnect: true,
     reconnectDelay: 1000,

@@ -7,6 +7,8 @@ import { navigate } from '../lib/router';
 import { getClient } from '../lib/api';
 import { uploadSettings, downloadSettings } from '../lib/settings-sync';
 import { enablePush, disablePush } from '../lib/push';
+import { allowNetworkAdoption } from '../lib/clientNetwork';
+import { RecoveryCodeSettings } from '../components/RecoveryCodeSettings';
 
 const LANGUAGE_NAMES: Record<string, string> = {
   en: 'English',
@@ -323,6 +325,10 @@ export const SettingsView: Component = () => {
         </section>
       </Show>
 
+      <Show when={authStatus() === 'ready'}>
+        <RecoveryCodeSettings />
+      </Show>
+
       <section class="settings-section">
         <h3>{t('settings_node_url')}</h3>
         <input
@@ -331,7 +337,12 @@ export const SettingsView: Component = () => {
           value={nodeUrl()}
           placeholder="http://localhost:41721"
           onInput={(e) => setNodeUrl(e.currentTarget.value)}
-          onBlur={() => setSetting('nodeUrl', nodeUrl())}
+          onBlur={() => {
+            if (nodeUrl() === getSetting('nodeUrl')) return;
+            setSetting('nodeUrl', nodeUrl());
+            // An explicit node choice may move the pinned network (web 0.88.0).
+            allowNetworkAdoption(nodeUrl());
+          }}
         />
       </section>
 

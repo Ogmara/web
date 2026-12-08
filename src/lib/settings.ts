@@ -36,6 +36,24 @@ export interface Settings {
    */
   keyVaultSeen: string;
   /**
+   * Key vault v2 marker (web 0.88.0, clients §8.5.1): the wallet address once
+   * this device has opened or published that wallet's v2 vault. A later v2
+   * 404 is then `blocked:missing`, never a reason to mint a new vault.
+   */
+  keyVaultV2Seen: string;
+  /**
+   * Id (hex) of the v2 recovery-code slot this device created or opened with
+   * (clients §8.5.1 "Recovery-slot marker"): if it disappears from the remote
+   * header the user is told the code no longer works. '' = none.
+   */
+  keyVaultV2RecoverySlot: string;
+  /**
+   * One-time "create a recovery code" nudge after the first v1 → v2
+   * migration (web 0.88.0): '' never offered, 'pending' shown until
+   * dismissed, 'done' dismissed or acted on.
+   */
+  keyVaultV2Nudge: '' | 'pending' | 'done';
+  /**
    * Stable per-install device id (32-byte hex) for the BUILT-IN wallet E2E model
    * (§2.4). Minted once; the public device identifier other users wrap keys to.
    * External (Extension/K5) wallets use their delegated device signing key instead.
@@ -97,6 +115,24 @@ export interface Settings {
    * Defaults to mainnet (the production registry).
    */
   kleverNetwork: 'mainnet' | 'testnet';
+
+  /**
+   * `kleverNetwork` is PINNED (web 0.88.0, user decision 2026-12-08): it is the
+   * client's CONFIGURED network and no longer follows whatever a node reports.
+   * Set on the first boot that reaches a node, and moved only by an explicit
+   * node choice in the picker. The post-quantum gate and `expectedNetwork`
+   * read the pinned value; a node on another network is refused.
+   */
+  kleverNetworkPinned: boolean;
+
+  /**
+   * Nodes that last reported `key_vault_v2` in `/health` (web 0.88.0): node
+   * URL → time (ms) of that report; a node that last reported WITHOUT it is
+   * absent. Read by the vault v2 first-mint rule (D34: `n` counts these
+   * nodes, reachable or not). Browser-scoped (a node's features are not
+   * per account), capped.
+   */
+  kv2Nodes: Record<string, number>;
 }
 
 const defaults: Settings = {
@@ -120,6 +156,9 @@ const defaults: Settings = {
   deviceRegistered: '',
   encKeyBound: '',
   keyVaultSeen: '',
+  keyVaultV2Seen: '',
+  keyVaultV2RecoverySlot: '',
+  keyVaultV2Nudge: '',
   deviceId: '',
   pushGatewayUrl: '',
   defaultLandingView: 'chat',
@@ -130,6 +169,8 @@ const defaults: Settings = {
   knownNodes: [],
   defaultNodeUrl: '',
   kleverNetwork: 'mainnet',
+  kleverNetworkPinned: false,
+  kv2Nodes: {},
 };
 
 /**
@@ -159,6 +200,10 @@ const PER_WALLET: ReadonlySet<keyof Settings> = new Set([
   'deviceId',
   // Whether this device has seen the wallet's key vault (keyVault.ts).
   'keyVaultSeen',
+  // Vault v2 (web 0.88.0): seen marker and our recovery-slot id.
+  'keyVaultV2Seen',
+  'keyVaultV2RecoverySlot',
+  'keyVaultV2Nudge',
 ] as (keyof Settings)[]);
 
 /** Whether a key is account-scoped rather than browser-scoped. */

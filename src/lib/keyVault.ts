@@ -35,7 +35,7 @@ import { createSignal } from 'solid-js';
 import * as ed from '@noble/ed25519';
 import { keccak_256 } from '@noble/hashes/sha3.js';
 import {
-  deriveVaultBackupKey,
+  deriveVaultKeksFromSig,
   sealKeyVault,
   openKeyVault,
   normalizeWalletSig,
@@ -70,9 +70,13 @@ import { verifyWalletSig, type WalletSigCrypto } from './walletSigVerify';
 import {
   createBackupKeySource,
   createVaultController,
+  usable,
   type PublishOutcome,
   type AccountStamp,
 } from './keyVaultCore';
+import { createV2Engine, type V2ActionResult, type V2Status } from './keyVaultV2Core';
+import { confirmV2AbsentOnPeers } from './keyVaultV2Peers';
+import { nodePqState } from './pqNode';
 
 const sigCrypto: WalletSigCrypto = {
   keccak256: keccak_256,
@@ -86,7 +90,12 @@ const sigCrypto: WalletSigCrypto = {
  * `too-large` / `overflow`: backups paused because the channel keyring refused
  * to export (see the module comment); Replace cannot help there.
  */
-export type KeyVaultIssueKind = 'wallet-mismatch' | 'unreadable' | 'missing' | 'too-large' | 'overflow';
+export type KeyVaultIssueKind =
+  | 'wallet-mismatch' | 'unreadable' | 'missing' | 'too-large' | 'overflow'
+  // Vault v2 (web 0.88.0, clients §8.5.1), each separate from the v1 state:
+  | 'v2-unreadable' | 'v2-missing' | 'v2-needs-update'
+  /** Our recovery code's slot vanished from the v2 header: create a new code. */
+  | 'v2-code-invalid';
 export interface KeyVaultIssue {
   kind: KeyVaultIssueKind;
   /** The connected wallet the issue is about. */
@@ -113,7 +122,8 @@ const keySource = createBackupKeySource({
   generation: getSwitchGeneration,
   sign: () => walletSignFn()(VAULT_SIGN_CLAIM),
   verify: (wallet, raw) => verifyWalletSig(sigCrypto, wallet, VAULT_SIGN_CLAIM, raw),
-  derive: deriveVaultBackupKey,
+  // One verified signature → the v1 key AND the v2 SIG-slot KEK (no extra prompt).
+  derive: deriveVaultKeksFromSig,
   log: e2elog,
   onIssueChange: () => refreshIssue(),
 });
@@ -183,6 +193,73 @@ function markSeen(wallet: string): void {
   if (getSetting('keyVaultSeen') !== wallet) setSetting('keyVaultSeen', wallet);
 }
 
+/** `keyVaultV2Seen` holds the wallet address itself, read only while per-wallet storage points at it. */
+function v2SeenMarker(wallet: string): boolean | null {
+  if (getWalletScope() !== wallet) return null;
+  return getSetting('keyVaultV2Seen') === wallet;
+}
+
+/** Bumped on every v2 state change, so `keyVaultV2Status()` is reactive. */
+const [v2Tick, setV2Tick] = createSignal(0);
+/** The wallet whose recovery code stopped working (latched until dismissed or the session changes). */
+let codeInvalidFor: { wallet: string; generation: number } | null = null;
+
+const v2 = createV2Engine({
+  currentWallet: walletAddress,
+  generation: getSwitchGeneration,
+  log: e2elog,
+  // An unreachable `/health` is "ask again later", never "unsupported" (audit N-R3-5).
+  supported: async () => {
+    const st = await nodePqState();
+    if (!st.reachable) throw new Error('node /health unavailable');
+    return st.vaultV2;
+  },
+  ensureKeys: async () => {
+    const owned = await keySource.ensure();
+    const w = walletAddress();
+    if (!owned || !w || !usable(owned, w) || !owned.v2Kek || !owned.v2Kek.some((b) => b !== 0)) return null;
+    return { wallet: w, sigKek: owned.v2Kek, walletPubkey: addressToPubkey(w) };
+  },
+  fetch: async () => {
+    const r = await getClient().getKeyVaultV2();
+    return r.status === 'found' ? r : { status: 'not_found' };
+  },
+  publish: async (data) => {
+    await getClient().syncKeyVaultV2(data);
+    e2elog('keyvault v2: published', { bytes: data.encrypted_vault.length });
+  },
+  importKeys: (keyring) => ({
+    conv: importConvKeysFromVault(keyring.conv),
+    chan: importChannelKeysFromVault(keyring.chan),
+  }),
+  snapshot: currentKeyring,
+  seenMarker: v2SeenMarker,
+  markSeen: (wallet) => {
+    if (getWalletScope() === wallet && getSetting('keyVaultV2Seen') !== wallet) setSetting('keyVaultV2Seen', wallet);
+  },
+  recoveryMarker: (wallet) => (getWalletScope() === wallet ? getSetting('keyVaultV2RecoverySlot') || null : null),
+  setRecoveryMarker: (wallet, idHex) => {
+    if (getWalletScope() === wallet) setSetting('keyVaultV2RecoverySlot', idHex ?? '');
+  },
+  onRecoveryCodeInvalid: (wallet) => {
+    codeInvalidFor = { wallet, generation: getSwitchGeneration() };
+    refreshIssue();
+  },
+  confirmAbsent: confirmV2AbsentOnPeers,
+  requestPublish: () => controller.scheduleBackup(),
+  onMigrated: (wallet) => {
+    if (getWalletScope() === wallet && getSetting('keyVaultV2Nudge') === '') {
+      setSetting('keyVaultV2Nudge', 'pending');
+      setV2Tick((n) => n + 1);
+    }
+  },
+  onStateChange: () => {
+    setV2Tick((n) => n + 1);
+    refreshIssue();
+  },
+  now: Date.now,
+});
+
 const controller = createVaultController({
   currentWallet: walletAddress,
   generation: getSwitchGeneration,
@@ -209,6 +286,7 @@ const controller = createVaultController({
   setTimer: (fn, ms) => setTimeout(fn, ms),
   clearTimer: (h) => clearTimeout(h as ReturnType<typeof setTimeout>),
   onStateChange: () => refreshIssue(),
+  v2: v2.hooks,
 });
 
 function refreshIssue(): void {
@@ -223,12 +301,26 @@ function refreshIssue(): void {
     return;
   }
   const st = controller.status();
-  if (st.restore === 'blocked' && st.blockReason) {
+  const v2now = v2.status();
+  // Both unreadable (the wallet's signature changed): the v2 recovery code is
+  // the way out, so its issue wins (audit N-R3-6).
+  if (st.restore === 'blocked' && st.blockReason && !(v2now.kind === 'blocked' && v2now.reason === 'unreadable')) {
     setIssueRaw({ kind: st.blockReason, wallet: w });
     return;
   }
   const p = exportPause;
-  setIssueRaw(p && p.wallet === w && p.generation === getSwitchGeneration() ? { kind: p.kind, wallet: w } : null);
+  if (p && p.wallet === w && p.generation === getSwitchGeneration()) {
+    setIssueRaw({ kind: p.kind, wallet: w });
+    return;
+  }
+  const v2s = v2.status();
+  if (v2s.kind === 'blocked') {
+    const kind = v2s.reason === 'unreadable' ? 'v2-unreadable' : v2s.reason === 'missing' ? 'v2-missing' : 'v2-needs-update';
+    setIssueRaw({ kind, wallet: w });
+    return;
+  }
+  const c = codeInvalidFor;
+  setIssueRaw(c && c.wallet === w && c.generation === getSwitchGeneration() ? { kind: 'v2-code-invalid', wallet: w } : null);
 }
 
 /** Forget the cached backup key + all session state (call on wallet disconnect/switch).
@@ -237,7 +329,9 @@ function refreshIssue(): void {
 export function clearKeyVaultSession(): void {
   keySource.clear();
   controller.clearSession();
+  v2.clearSession();
   exportPause = null;
+  codeInvalidFor = null;
   refreshIssue();
 }
 
@@ -253,6 +347,7 @@ export function tryRestoreKeyVault(): void {
 export function retryKeyVault(): void {
   keySource.clearMismatch();
   controller.retry();
+  if (v2.status().kind === 'blocked') v2.retry();
   // A paused export is re-tried by attempting a backup (it re-exports).
   if (exportPause) controller.scheduleBackup();
   refreshIssue();
@@ -306,6 +401,80 @@ export function pruneKeyVaultAndRetry(
   e2elog('keyvault: user pruned channel keys', { level: plan.level, removedCount });
   if (removedCount > 0) void controller.backupNow().finally(() => refreshIssue());
   return { removedCount };
+}
+
+// --- Vault v2 (web 0.88.0, clients §8.5.1) ---------------------------------------
+
+/** The v2 vault state of the active account (reactive). */
+export function keyVaultV2Status(): V2Status {
+  v2Tick();
+  return v2.status();
+}
+
+/**
+ * "Create recovery code" (Settings → Encryption): add a RECOVERY_CODE slot for
+ * `codeBytes` (20 bytes from `generateRecoveryCode`, shown once and retyped by
+ * the user). `needs_mint_confirm`: no v2 vault could be confirmed — ask the
+ * user to accept the warning, then call again with `confirmUnverifiedMint`.
+ * `done` only after the node served the vault back with the slot opening.
+ */
+export async function createKeyVaultRecoveryCode(codeBytes: Uint8Array, confirmUnverifiedMint: boolean): Promise<V2ActionResult> {
+  const out = await v2.createRecoveryCode(codeBytes, confirmUnverifiedMint);
+  if (out === 'done') codeInvalidFor = null;
+  refreshIssue();
+  return out;
+}
+
+/** "Restore with recovery code" (banner on `v2-unreadable`, Settings). */
+export async function restoreKeyVaultWithRecoveryCode(codeBytes: Uint8Array): Promise<V2ActionResult> {
+  keySource.clearMismatch();
+  const out = await v2.restoreWithRecoveryCode(codeBytes);
+  refreshIssue();
+  return out;
+}
+
+/**
+ * v2 Replace, after TWO separate confirmations (the UI shows both): mints a
+ * new vault root key; every key only the old v2 backup held and every older
+ * recovery code stop working. Only from `v2-unreadable` / `v2-missing`, and
+ * only for `forAccount` (captured before the first confirm opened).
+ */
+export async function replaceKeyVaultV2(forAccount: AccountStamp | null): Promise<V2ActionResult> {
+  if (!forAccount) return 'stale';
+  const out = await v2.replace(forAccount);
+  refreshIssue();
+  return out;
+}
+
+/**
+ * Whether to show the one-time recovery-code nudge (after the first v1 → v2
+ * migration): pending, a v2 vault is held and no code of ours exists. Reactive.
+ */
+export function keyVaultRecoveryNudge(): boolean {
+  v2Tick();
+  if (!walletAddress() || getSetting('keyVaultV2Nudge') !== 'pending') return false;
+  const s = v2.status();
+  return s.kind === 'held' && !s.hasRecoverySlot;
+}
+
+/** Dismiss the nudge for good (also when the user follows it). */
+export function dismissKeyVaultRecoveryNudge(): void {
+  if (walletAddress()) setSetting('keyVaultV2Nudge', 'done');
+  setV2Tick((n) => n + 1);
+}
+
+/** Dismiss the "recovery code no longer valid" notice. */
+export function dismissKeyVaultCodeNotice(): void {
+  codeInvalidFor = null;
+  refreshIssue();
+}
+
+/** Run the session restore now (Settings opens it: v2 state then reflects the node). */
+export function ensureKeyVaultRestored(): void {
+  controller.tryRestore();
+  // v1 may already be `done` while v2 is still idle (its `/health` read
+  // failed earlier this session): retry v2 alone (audit N-R4-2).
+  if (v2.status().kind === 'idle') void v2.hooks.restore();
 }
 
 // Register into the crypto caches at module load (imported for side effects).

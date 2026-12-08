@@ -25,6 +25,9 @@ import {
   buildDeviceEncBinding,
   buildDeviceEncRevoke,
   verifyEncKeyBinding,
+  verifyEncKeyKem,
+  kemPublicKeyHex,
+  xwingRandomSeed,
   type WalletSignFn,
 } from '@ogmara/sdk';
 import {
@@ -32,13 +35,21 @@ import {
   rebindGate, staleRevocationCandidates, createSingleFlight,
   type RebindState,
 } from './encBindingPolicy';
-import { encVaultGet, encVaultStoreAt, encSlotName, deviceVaultGetSigner } from './vault';
+import {
+  encVaultGet, encVaultGetAt, encVaultStoreAt, encSlotName, deviceVaultGetSigner,
+  kemSlotName, kemVaultGetAt, kemVaultGetOrPutAt, retireDeviceKeysAt,
+} from './vault';
 import { getSetting, setSetting } from './settings';
 import { signMessage } from './klever';
 import { getActiveSigner } from './signerRef';
-import { getClient } from './api';
-import { getSwitchGeneration, getWalletScope, scopedGet, scopedSet } from './walletScope';
+import { getClient, getCurrentNodeUrl, getKnownNodes } from './api';
+import { OgmaraClient, validateNodeUrl } from '@ogmara/sdk';
+import { clientNetwork } from './clientNetwork';
+import { MAX_PEER_NODES, PEER_TIMEOUT_MS, peerHostAllowed } from './epochWiring';
+import { getSwitchGeneration, getWalletScope, registerWalletSwitchReset, scopedGet, scopedSet } from './walletScope';
 import { e2elog, withRetry, isRateLimit } from './e2eDebug';
+import { nodePqState } from './pqNode';
+import { ENC_KEY_REVOCATIONS_FULL, ENC_KEY_REVOKED, nodeErrorCode } from './pqPolicy';
 
 const bytesToHex = (b: Uint8Array): string =>
   Array.from(b, (x) => x.toString(16).padStart(2, '0')).join('');
@@ -140,8 +151,157 @@ export async function getOrCreateEncKeypair(): Promise<{ privateKey: Uint8Array;
     throw new Error('No wallet is active — refusing to create a device encryption key');
   }
   const kp = generateDeviceEncKeypair();
-  await encVaultStoreAt(slot, kp.privateKey);
+  try {
+    await encVaultStoreAt(slot, kp.privateKey);
+  } catch (e) {
+    // Another tab minted first (single-transaction get-or-put, audit C2):
+    // adopt the key that is on disk.
+    // Read the CAPTURED slot (a wallet switch meanwhile must not hand back
+    // another account's key — audit N-R3-2).
+    const raced = await encVaultGetAt(slot);
+    kp.privateKey.fill(0);
+    if (raced) return { privateKey: raced, publicKeyHex: encPublicKeyHex(raced) };
+    throw e;
+  }
   return kp;
+}
+
+/** This account's device KEM key (X-Wing seed + its public key). */
+export interface DeviceKem {
+  seed: Uint8Array;
+  kemPubHex: string;
+}
+
+/** `kem_pub` of the seed held per slot (the keygen is not free; a switch clears it). */
+const kemPubMemo = new Map<string, DeviceKem>();
+/** One creation in flight per slot, so concurrent callers never race the no-overwrite store. */
+const kemCreating = new Map<string, Promise<DeviceKem>>();
+registerWalletSwitchReset(() => {
+  for (const k of kemPubMemo.values()) k.seed.fill(0);
+  kemPubMemo.clear();
+  kemCreating.clear();
+});
+
+/**
+ * Load or create this account's device KEM key (clients §8.2 "Device KEM key
+ * lifecycle"): a random X-Wing seed in its own per-account IndexedDB slot,
+ * persisted (and read back) before it is ever used. Refuses with no wallet in
+ * scope, and when the wallet changes before the mint. The returned `seed` is
+ * a copy: the caller may wipe it.
+ */
+export async function getOrCreateKemSeed(): Promise<DeviceKem> {
+  const slot = kemSlotName();
+  const scopeAtEntry = getWalletScope();
+  if (!slot || !scopeAtEntry) throw new Error('No wallet is active — refusing to create a device KEM key');
+  const copy = (k: DeviceKem): DeviceKem => ({ seed: k.seed.slice(), kemPubHex: k.kemPubHex });
+  const memo = kemPubMemo.get(slot);
+  if (memo) return copy(memo);
+  let p = kemCreating.get(slot);
+  if (!p) {
+    p = (async (): Promise<DeviceKem> => {
+      let seed = await kemVaultGetAt(slot);
+      if (!seed) {
+        if (getWalletScope() !== scopeAtEntry) {
+          throw new Error('The active wallet changed — refusing to create a device KEM key');
+        }
+        // One transaction: another tab minting at the same time gets (and we
+        // return) whichever seed is on disk, never an unsaved one (audit C2).
+        const fresh = xwingRandomSeed();
+        seed = await kemVaultGetOrPutAt(slot, fresh);
+        fresh.fill(0);
+      }
+      return { seed, kemPubHex: kemPublicKeyHex(seed) };
+    })().finally(() => {
+      // Only our own entry (a rotation may have replaced it — audit N-R5-2).
+      if (kemCreating.get(slot) === p) kemCreating.delete(slot);
+    });
+    kemCreating.set(slot, p);
+  }
+  const k = await p;
+  // Memoized only while the slot still belongs to the active wallet.
+  if (kemSlotName() === slot) kemPubMemo.set(slot, k);
+  return copy(k);
+}
+
+/** The persisted "device keys rotated" time, per wallet scope. */
+const ROTATED_KEY = 'ogmara.encKeyRotatedAt';
+/** At most one automatic device-key rotation per account per day. */
+const ROTATE_MIN_GAP_MS = 24 * 3_600_000;
+
+/**
+ * Does ANOTHER node also refuse `envelope` (our binding) as revoked? A single
+ * node's `enc_key_revoked` is never enough to rotate (audit C1): the answer is
+ * node-controlled, and acting on it makes wraps to our current keys useless
+ * here and publishes a permanent revoke. Peers: the user's other known nodes
+ * on the configured network (same selection rules as the key-commitment
+ * check), at most {@link MAX_PEER_NODES}. A peer that ACCEPTS the binding (or
+ * can't be asked) is no confirmation.
+ */
+async function revokeConfirmedByPeer(wallet: string, envelope: Uint8Array, stillOurs: () => boolean): Promise<boolean> {
+  const norm = (u: string) => u.replace(/\/+$/, '').toLowerCase();
+  const current = norm(getCurrentNodeUrl() || '');
+  const peers: string[] = [];
+  for (const raw of getKnownNodes()) {
+    const u = typeof raw === 'string' ? validateNodeUrl(raw) : null;
+    if (!u || !peerHostAllowed(u) || norm(u) === current || peers.some((x) => norm(x) === norm(u))) continue;
+    peers.push(u.replace(/\/+$/, ''));
+    if (peers.length >= MAX_PEER_NODES) break;
+  }
+  for (const u of peers) {
+    if (!stillOurs()) return false;
+    try {
+      const client = new OgmaraClient({ nodeUrl: u, timeout: PEER_TIMEOUT_MS, expectedNetwork: clientNetwork() });
+      // A v2 binding goes only to a node on our network that lists `pq_kem_v1`
+      // (protocol §2.4; spec audit S5) — it is a real publish, not a probe.
+      const h = await client.health();
+      if (h.network !== clientNetwork() || !(Array.isArray(h.features) && h.features.includes('pq_kem_v1'))) continue;
+      if (!stillOurs()) return false;
+      await client.publishEncKeyEnvelope(wallet, envelope);
+      return false; // the peer took our binding: not revoked there
+    } catch (e) {
+      if (nodeErrorCode(e) === ENC_KEY_REVOKED) return true;
+      // unreachable / other refusal: ask the next peer
+    }
+  }
+  return false;
+}
+
+/**
+ * Mint a NEW enc key and KEM seed for this account. Used when the revoke of
+ * our key is confirmed by a second node, or when our own row carries ANOTHER
+ * wallet-signed KEM key for our enc_pub (a lost seed: clients §8.2 — a KEM key
+ * is only ever replaced by a full device-key rotation). The old secrets are
+ * archived, never deleted (`retireDeviceKeysAt`, all or nothing), and a failed
+ * unwrap still tries them (`retiredDeviceKeys`). At most once per account per
+ * {@link ROTATE_MIN_GAP_MS}; the latch is set only AFTER the retire succeeded.
+ */
+async function rotateDeviceKeys(
+  walletAddress: string, stillOurs: () => boolean, why: string, judgedEnc: Uint8Array,
+): Promise<'rotated' | 'changed' | 'skipped'> {
+  const encSlot = encSlotName();
+  const kemSlot = kemSlotName();
+  if (!stillOurs() || getWalletScope() !== walletAddress) return 'skipped';
+  const last = Number(scopedGet(ROTATED_KEY) ?? 0);
+  const now = Date.now();
+  if (Number.isFinite(last) && last > 0 && now - last < ROTATE_MIN_GAP_MS) {
+    e2elog('binding: device-key rotation already ran recently (skipped)', { why });
+    return 'skipped';
+  }
+  const r = await retireDeviceKeysAt(encSlot, kemSlot, now, bytesToHex(judgedEnc));
+  if (kemSlot) {
+    kemPubMemo.get(kemSlot)?.seed.fill(0);
+    kemPubMemo.delete(kemSlot);
+    // An in-flight creation may have read the retired seed (audit N-R4-3).
+    kemCreating.delete(kemSlot);
+  }
+  if (r === 'changed') {
+    // Another tab / connect path rotated first: bind the key now on disk.
+    e2elog('binding: device keys were already rotated elsewhere', { why });
+    return 'changed';
+  }
+  if (getWalletScope() === walletAddress) scopedSet(ROTATED_KEY, String(now));
+  e2elog('binding: new device keys minted', { why });
+  return 'rotated';
 }
 
 /**
@@ -190,6 +350,11 @@ async function revokeStaleEncKeys(
       e2elog('revoked stale enc_pub', { deviceId, staleEncPub: k.enc_pub });
     }
   } catch (e) {
+    if (nodeErrorCode(e) === ENC_KEY_REVOCATIONS_FULL) {
+      // The wallet holds the node's maximum of revoke records: retrying can't help.
+      e2elog('stale enc_pub NOT revoked: the wallet has too many revoked keys (enc_key_revocations_full)');
+      return;
+    }
     console.warn('[deviceEnc] stale enc-key revoke skipped:', e);
   }
 }
@@ -203,7 +368,7 @@ async function revokeStaleEncKeys(
  */
 export async function ensureDeviceEncBinding(
   walletAddress: string,
-  opts: { fromRebindRequest?: boolean } = {},
+  opts: { fromRebindRequest?: boolean; afterRotation?: boolean } = {},
 ): Promise<void> {
   if (!walletAddress) return;
   const fromRequest = opts.fromRebindRequest === true;
@@ -228,8 +393,32 @@ export async function ensureDeviceEncBinding(
   // below retires the old account's real key, making every envelope already
   // wrapped to it permanently undecryptable.
   if (!stillOurs()) return;
-  const marker = `v2:${walletAddress}:${kp.publicKeyHex}`;
-  const markerSet = getSetting('encKeyBound') === marker;
+
+  // Post-quantum (web 0.88.0, clients §8.2): on a node that takes v2 bindings
+  // (`pq_kem_v1`) our row must carry OUR verified X-Wing key. The seed is
+  // minted (and persisted) before it is ever published.
+  const pqState = await nodePqState();
+  if (!stillOurs()) return;
+  // Unknown node capability: decide nothing now (a v1 binding here would
+  // downgrade a row that should carry our KEM key). Retried on the next connect.
+  if (!pqState.reachable) {
+    e2elog('binding: node /health unavailable — binding check postponed');
+    return;
+  }
+  const pq = pqState.pqKem;
+  const kem = pq ? await getOrCreateKemSeed() : null;
+  if (!stillOurs()) {
+    kem?.seed.fill(0);
+    return;
+  }
+  kem?.seed.fill(0); // only the public key is needed below
+  const marker = kem
+    ? `v3:${walletAddress}:${kp.publicKeyHex}:${kem.kemPubHex.slice(0, 32)}`
+    : `v2:${walletAddress}:${kp.publicKeyHex}`;
+  const stored = getSetting('encKeyBound');
+  // A v3 marker also covers a node without `pq_kem_v1` (audit W3): moving
+  // between node types must not re-publish (a wallet prompt for Extension / K5).
+  const markerSet = stored === marker || (!kem && stored.startsWith(`v3:${walletAddress}:${kp.publicKeyHex}:`));
 
   // Registry-verified (not just the local marker): the marker only records what
   // WE last published — it can't see that the node's enc_pub for our device_id
@@ -239,6 +428,8 @@ export async function ensureDeviceEncBinding(
   // device_id bound to our CURRENT enc_pub WITH a verifying wallet signature.
   let registryHasCurrentKey = false;
   let registryBound = false;
+  let needsKem = false;
+  let kemConflict = false;
   let network: string;
   try {
     network = await getClient().getNetwork();
@@ -251,9 +442,17 @@ export async function ensureDeviceEncBinding(
     );
     registryHasCurrentKey = !!mine;
     if (mine) registryBound = (await verifyEncKeyBinding(mine, walletAddress, network)).status === 'bound';
+    if (mine && registryBound && kem) {
+      const v = await verifyEncKeyKem(mine, walletAddress, network);
+      const served = v.status === 'bound' ? Array.from(v.kemPub, (x) => x.toString(16).padStart(2, '0')).join('') : null;
+      if (served === kem.kemPubHex) needsKem = false;
+      else if (served) kemConflict = true; // another KEM key is bound to our enc_pub
+      else needsKem = true;
+    }
     if (!stillOurs()) return;
     e2elog('binding check', {
       deviceId, localEncPub: kp.publicKeyHex, registryHasCurrentKey, registryBound, markerSet,
+      pq, needsKem, kemConflict,
     });
   } catch {
     // Registry unreachable (429/offline): fall back to the local marker so we
@@ -262,9 +461,19 @@ export async function ensureDeviceEncBinding(
     network = await getClient().getNetwork();
     if (!stillOurs()) return;
   }
+  if (kemConflict) {
+    // Our enc_pub carries ANOTHER wallet-signed KEM key: our seed was lost
+    // (only our own wallet can sign it). A different kem_pub is never
+    // published for one enc_pub (clients §8.2): rotate the whole device key.
+    e2elog('binding: our enc_pub carries another KEM key on the node — rotating the device key', { deviceId });
+    if (!opts.afterRotation && (await rotateDeviceKeys(walletAddress, stillOurs, 'kem_conflict', kp.privateKey)) !== 'skipped') {
+      return ensureDeviceEncBinding(walletAddress, { ...opts, afterRotation: true });
+    }
+    return;
+  }
   const backoffId = `${deviceId.toLowerCase()}:${kp.publicKeyHex.toLowerCase()}`;
-  if (registryBound) clearRebindState(backoffId); // bound again: forget the backoff
-  const action = bindingAction({ registryHasCurrentKey, registryBound, markerSet, external: isExternalWallet() });
+  if (registryBound && !needsKem) clearRebindState(backoffId); // bound again: forget the backoff
+  const action = bindingAction({ registryHasCurrentKey, registryBound, markerSet, external: isExternalWallet(), needsKem });
   if (action === 'skip') return;
   if (action === 'rebind-needs-prompt') {
     e2elog('binding: own enc key is not wallet-bound; re-bind skipped (needs a wallet prompt) — reconnect re-binds', {
@@ -272,13 +481,15 @@ export async function ensureDeviceEncBinding(
     });
     return;
   }
-  // Gated publishes (`rebindGate`, W1): a RE-bind of our listed-but-unbound row,
-  // and EVERY publish started by the epoch protocol's re-bind request. Never
-  // against a node that cannot store signed bindings (< 0.142.0 — the row would
-  // stay `unbound` whatever we publish), never from the request path for an
-  // external wallet, and backed off 1 h -> 4 h -> 24 h per (wallet, device,
-  // enc_pub), 1 h after a 429 (DeviceEnc: 10/h per wallet).
-  const needsRebind = registryHasCurrentKey && !registryBound;
+  // Gated publishes (`rebindGate`, W1): a RE-bind of our listed row (unbound,
+  // or bound without our KEM key), and EVERY publish started by the epoch
+  // protocol's re-bind request. Never against a node that cannot store signed
+  // bindings (< 0.142.0 — the row would stay `unbound` whatever we publish),
+  // never from the request path for an external wallet, and backed off
+  // 1 h -> 4 h -> 24 h per (wallet, device, enc_pub), 1 h after a 429
+  // (DeviceEnc: 10/h per wallet). So an Extension / K5 wallet sees at most
+  // one v2 re-bind prompt per session.
+  const needsRebind = registryHasCurrentKey && (!registryBound || needsKem);
   const gated = needsRebind || fromRequest;
   if (gated) {
     let health: { version?: unknown; features?: unknown } | null = null;
@@ -297,7 +508,7 @@ export async function ensureDeviceEncBinding(
       e2elog('binding: gated publish skipped', { deviceId, gate, attempts: state?.attempts, nextAt: state?.nextAt });
       return;
     }
-    e2elog('binding: (re-)binding own enc key', { deviceId, needsRebind, fromRequest });
+    e2elog('binding: (re-)binding own enc key', { deviceId, needsRebind, needsKem, fromRequest });
   }
 
   const sign = walletSignFn();
@@ -307,6 +518,8 @@ export async function ensureDeviceEncBinding(
     deviceIdHex: deviceId,
     walletSign: sign,
     network,
+    // v2 claim (one wallet prompt, D5): binds the KEM key to this enc_pub + device.
+    kemPubHex: kem?.kemPubHex,
   });
   if (!stillOurs()) return; // the wallet signature may have taken a while
   try {
@@ -318,10 +531,21 @@ export async function ensureDeviceEncBinding(
     if (gated && stillOurs()) {
       writeRebindState(backoffId, afterRebind(readRebindState(backoffId), Date.now(), isRateLimit(e) ? 'rate_limited' : 'failed'));
     }
+    if (nodeErrorCode(e) === ENC_KEY_REVOKED && !opts.afterRotation && stillOurs()) {
+      // Our enc key (or KEM key) was revoked: bind a NEW one — only when a
+      // second node confirms it (audit C1), and at most once.
+      if (await revokeConfirmedByPeer(walletAddress, envelope, stillOurs)) {
+        if ((await rotateDeviceKeys(walletAddress, stillOurs, 'enc_key_revoked', kp.privateKey)) !== 'skipped') {
+          return ensureDeviceEncBinding(walletAddress, { ...opts, afterRotation: true });
+        }
+      } else {
+        e2elog('binding: node says our enc key is revoked, no other node confirms — not rotating', { deviceId });
+      }
+    }
     throw e;
   }
   if (gated && stillOurs()) writeRebindState(backoffId, afterRebind(readRebindState(backoffId), Date.now(), 'published'));
-  e2elog('published binding', { deviceId, encPub: kp.publicKeyHex });
+  e2elog('published binding', { deviceId, encPub: kp.publicKeyHex, v2: !!kem });
   // Re-checked before the DESTRUCTIVE step: revocation is not reversible and
   // the publish above may itself have taken a while.
   if (!stillOurs()) return;

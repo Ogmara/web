@@ -339,7 +339,13 @@ export type ChannelKeyIssue =
   /** Our own enc key is not wallet-bound; a re-bind was requested. */
   | 'binding'
   /** Members could not agree on a key yet (`unconfirmed_exhausted`, refused publish). */
-  | 'agree';
+  | 'agree'
+  /** The node's post-quantum activation value differs from this client's: nothing is wrapped (web 0.88.0). */
+  | 'pq_mismatch'
+  /** The node cannot store hybrid wraps while the gate is on: "node needs update" (web 0.88.0). */
+  | 'pq_node_update'
+  /** The node refused a wrap as classic after activation (`key_wrap_pq_required`, web 0.88.0). */
+  | 'pq_required';
 
 export interface EstablishParams {
   session: EpochSession;
@@ -367,6 +373,8 @@ export interface EstablishSelf {
   deviceId: string;
   signingAddress: string;
   encPub: Uint8Array;
+  /** This device's X-Wing key when our own wrap is hybrid (web 0.88.0). */
+  kemPub?: Uint8Array;
 }
 
 /** Classified result of one establishment call. */

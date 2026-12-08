@@ -4,11 +4,12 @@ import { App } from './App';
 import { initI18n } from './i18n/init';
 import { initTheme } from './lib/theme';
 import { initAuth } from './lib/auth';
-import { initWs } from './lib/ws';
+import { initWs, wsIsActive } from './lib/ws';
 import { detectKleverExtension, setContractAddress, setKleverNetwork, resolveNetworkReadyFallback } from './lib/klever';
 import { detectK5, checkK5Callback } from './lib/k5';
 import { getActiveSigner } from './lib/signerRef';
-import { getClient, bootstrapNodeSelection } from './lib/api';
+import { getClient, bootstrapNodeSelection, resetClient, getCurrentNodeUrl } from './lib/api';
+import { decideNodeNetwork, takeNetworkAdoption } from './lib/clientNetwork';
 import { installNetworkActivityTracker } from './lib/network-activity';
 // Side-effect import: registers the E2E key-recovery vault (P3) backup/restore hooks
 // into the DM + channel key caches.
@@ -60,7 +61,16 @@ bootstrapNodeSelection()
     // Fetch node config for on-chain operations (contract address + network)
     getClient().networkStats().then((stats: any) => {
       if (stats?.contract_address) setContractAddress(stats.contract_address);
-      if (stats?.network) setKleverNetwork(stats.network);
+      // The CONFIGURED network is pinned (web 0.88.0): a node's value is adopted
+      // only on the first boot or right after the user picked this node.
+      const d = decideNodeNetwork(stats?.network, takeNetworkAdoption(getCurrentNodeUrl()));
+      if (d.mismatch) console.warn('[network] the node reports another network than the configured one — it is not used for signing');
+      setKleverNetwork(d.network);
+      if (d.pinChanged) {
+        // Re-create the API client (and socket) so they carry `expectedNetwork`.
+        resetClient();
+        if (wsIsActive()) initWs(getActiveSigner() ?? undefined);
+      }
     }).catch(() => {
       // Node unreachable — resolve networkReady so connectExtension() doesn't
       // hang forever. It will use mainnet provider URLs as a fallback.

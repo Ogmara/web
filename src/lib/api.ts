@@ -6,6 +6,7 @@ import { createSignal } from 'solid-js';
 import { OgmaraClient, DEFAULT_NODE_URL, discoverAndPingNodes, pingNode, validateNodeUrl, type NodeWithPing } from '@ogmara/sdk';
 import { getSetting, setSetting } from './settings';
 import { getActiveSigner } from './signerRef';
+import { allowNetworkAdoption, clientNetwork, expectedNetwork, networkPinned } from './clientNetwork';
 
 let client: OgmaraClient | null = null;
 
@@ -112,7 +113,9 @@ function resolveNodeUrl(): string {
  */
 export function getClient(): OgmaraClient {
   if (!client) {
-    client = new OgmaraClient({ nodeUrl: resolveNodeUrl() });
+    // `expectedNetwork` (web 0.88.0): once the configured network is pinned, a
+    // node reporting another one is refused before anything is signed for it.
+    client = new OgmaraClient({ nodeUrl: resolveNodeUrl(), expectedNetwork: expectedNetwork() });
     const signer = getActiveSigner();
     if (signer) client.withSigner(signer);
   }
@@ -159,6 +162,9 @@ export function removeKnownNode(url: string): void {
  */
 export function switchNode(nodeUrl: string): void {
   switchNodeSilent(nodeUrl);
+  // An explicit picker choice may move the pinned network (web 0.88.0): the
+  // user chose a node on that network. Consumed by the boot after the reload.
+  allowNetworkAdoption(nodeUrl);
   // Mark this as an EXPLICIT user choice so the post-reload
   // `bootstrapNodeSelection()` honors it instead of re-running best-ping
   // (or pinned-default) selection and bouncing the user onto a different
@@ -278,6 +284,24 @@ export function getLastBootstrapResult(): BootstrapResult | null {
   return lastBootstrapResult();
 }
 
+/** At most this many candidates are asked for their network during boot selection. */
+const MAX_NETWORK_PROBES = 6;
+
+/**
+ * Whether `url` reports the pinned configured network in `/health` (always
+ * true before the first pin: that boot adopts the network). Unreachable or
+ * unparseable = false.
+ */
+async function onConfiguredNetwork(url: string): Promise<boolean> {
+  if (!networkPinned()) return true;
+  try {
+    const h = await new OgmaraClient({ nodeUrl: url, timeout: 3000 }).health();
+    return h.network === clientNetwork();
+  } catch {
+    return false;
+  }
+}
+
 export async function bootstrapNodeSelection(): Promise<BootstrapResult> {
   // One-time cleanup: purge the deprecated hardcoded seed
   // (`node.ogmara.org`) from persisted known-nodes if present. It's now
@@ -315,7 +339,7 @@ export async function bootstrapNodeSelection(): Promise<BootstrapResult> {
   const pinned = getDefaultNodeUrl();
   if (pinned) {
     const ping = await pingNode(pinned, 3000);
-    if (ping !== Infinity) {
+    if (ping !== Infinity && (await onConfiguredNetwork(pinned))) {
       if (pinned !== getCurrentNodeUrl()) switchNodeSilent(pinned);
       const result: BootstrapResult = { chosen: pinned, reason: 'default' };
       setLastBootstrapResult(result);
@@ -326,9 +350,14 @@ export async function bootstrapNodeSelection(): Promise<BootstrapResult> {
 
   const candidates = await getAvailableNodes().catch(() => [] as NodeWithPing[]);
   const reachable = candidates.filter((c) => c.ping !== Infinity);
-  if (reachable.length > 0) {
-    reachable.sort((a, b) => a.ping - b.ping);
-    const best = reachable[0].url;
+  reachable.sort((a, b) => a.ping - b.ping);
+  // Fastest node ON THE CONFIGURED NETWORK (web 0.88.0): a node reporting
+  // another network is skipped, never adopted. Bounded: a few health reads.
+  // Probed in parallel (audit N15): the fastest node that passes wins.
+  const probed = reachable.slice(0, MAX_NETWORK_PROBES);
+  const ok = await Promise.all(probed.map((c) => onConfiguredNetwork(c.url)));
+  const best: string | null = probed.find((_, i) => ok[i])?.url ?? null;
+  if (best) {
     if (best !== getCurrentNodeUrl()) switchNodeSilent(best);
     const result: BootstrapResult = {
       chosen: best,
