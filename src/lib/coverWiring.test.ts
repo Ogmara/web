@@ -90,7 +90,14 @@ test('establish deps: guard after every publish step; own wraps author-verified;
   const io = fnBody(crypto, 'function makeIO');
   assert.match(io, /guard\('publish channel key'\);\s*const r = await getClient\(\)\.publishChannelKeyEnvelope\(bytes\);\s*guard\('publish channel key'\);/);
   assert.match(io, /fetchOwnWrap: ownWrapFetcher\(/);
-  assert.match(fnBody(crypto, 'function ownWrapFetcher'), /makeOwnWrapFetcher\(/);
+  // Own wraps: fetched with ?proof=1 and author-verified (with the retired-key
+  // fallback, web 0.88.1) before anything is returned.
+  const own = fnBody(crypto, 'function ownWrapFetcher');
+  assert.match(own, /\{ proof: true \}/);
+  assert.match(own, /verifyChannelKeyWrapAnyKey\(/);
+  assert.match(own, /if \(!v\.ok\)[\s\S]*?return null;/);
+  // The fallback is tried ONLY when the unwrap failed — never for another reason.
+  assert.match(fnBody(crypto, 'async function verifyChannelKeyWrapAnyKey'), /v\.reason !== 'unwrap_failed'/);
   assert.match(io, /collectPeerCommitments\(e, peerReaders\(ctx, channelId\)/);
   assert.match(fnBody(crypto, 'function peerReaders'), /getKnownNodes\(\)/);
   assert.match(io, /verifyEncKeyBinding\(row, ctx\.wallet, network\)\)\.status === 'bound'/);
