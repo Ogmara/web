@@ -31,6 +31,9 @@
 import { createSignal } from 'solid-js';
 import {
   computeChannelScope,
+  keyPredatesPqActivation,
+  pqRequiredAt,
+  pqRotationStaggerMs,
   verifyChannelKeyWrap,
   unwrapKeyForDevice,
   KeyScopeKind,
@@ -332,6 +335,8 @@ registerWalletSwitchReset(resetCoverState);
  * account is even held, decryptable or exported for the next one.
  */
 function clearKeysOnSwitch(): void {
+  for (const t of pqRotationTimers.values()) clearTimeout(t);
+  pqRotationTimers.clear();
   channelKeys.clear();
   wrappedToDevices.clear();
 }
@@ -339,6 +344,8 @@ registerWalletSwitchReset(clearKeysOnSwitch);
 
 export function clearChannelKeyCache(): void {
   channelKeys.clear();
+  for (const t of pqRotationTimers.values()) clearTimeout(t);
+  pqRotationTimers.clear();
   clearChannelWrapAlgs();
   wrappedToDevices.clear();
   resetCoverState();
@@ -1090,6 +1097,14 @@ export async function coverChannelMembers(
     }
     const epoch = latest.epoch;
     latest.key.fill(0);
+    // Post-quantum activation rotation, opened / background trigger: judged
+    // on the TRUSTED FINAL key only; staggered, re-checked after the wait; a
+    // pre-activation key is not covered meanwhile.
+    const tf = trustedFinalKey(scopeHex, bound);
+    if (tf && predatesPqActivation(channelId, tf.keyTs)) {
+      schedulePqRotation(ctx.wallet, channelId, scope, isPrivate);
+      return;
+    }
     const done = wrappedToDevices.get(ckey(scopeHex, epoch)) ?? new Set<string>();
     const { targets, incomplete } = await getChannelTargets(
       channelId, hint, ctx.wallet, guard, (t) => done.has(targetKey(t)),
@@ -1101,6 +1116,11 @@ export async function coverChannelMembers(
       try {
         if (!entry) {
           e2elog('channel cover skipped: key no longer held', { channelId, epoch });
+        } else if (entry.pair && predatesPqActivation(channelId, entry.pair.keyTs)) {
+          // A pre-activation key that is not (yet) trusted-final escaped the
+          // check above; it must not reach new devices either. (A legacy entry
+          // has no pair and falls through to the rotate branch below.)
+          e2elog('channel cover skipped: key predates PQ activation', { channelId, epoch });
         } else if (coverAllowedFor(st, entry) && !channelKeys.checks.isLost(scopeHex, epoch, entry.key)) {
           await wrapKeyToMembers(ctx, channelId, scopeHex, entry, epoch, missing, guard);
           e2elog('channel cover: wrapped to new devices', { channelId, count: missing.length });
@@ -1183,6 +1203,73 @@ async function nodeHighest(channelId: number, guard: Guard): Promise<KeyCommitme
     e2elog('channel key: highest epoch unavailable', { channelId, err: (e as Error)?.message });
     return null;
   }
+}
+
+/**
+ * Whether the key held at `epoch` must be rotated away from because it was
+ * established before the post-quantum activation (protocol §8.1.6): only on a
+ * channel that rotates (private-range id or creator pin — public / ReadPublic
+ * channels are never forced), only once the activation has passed on the
+ * CONFIGURED network, judged by the key's `key_ts` (none = legacy =
+ * pre-activation). Mainnet (activation 0) never rotates.
+ */
+function predatesPqActivation(channelId: number, keyTs: number | undefined): boolean {
+  if (!rotationAllowed(channelId)) return false;
+  const network = clientNetwork();
+  if (!pqRequiredAt(network, Date.now())) return false;
+  return keyPredatesPqActivation(network, keyTs);
+}
+
+/**
+ * The channel's TRUSTED FINAL key within the node bound (what a send would use,
+ * `bestForSend({finalOnly})`) — the only key the activation check judges
+ * (protocol §8.1.6, 05 §8.4 5a): an unverified node-served key must neither
+ * trigger nor suppress a rotation, nor push its target. Key material wiped.
+ */
+function trustedFinalKey(scopeHex: string, maxEpoch: number): { epoch: number; keyTs: number | undefined } | null {
+  const t = channelKeys.ring.bestForSend(scopeHex, { finalOnly: true, maxEpoch });
+  if (!t) return null;
+  t.key.fill(0);
+  return { epoch: t.epoch, keyTs: t.pair?.keyTs };
+}
+
+/** The `key_ts` of the exact key about to be sent (its pair; none = legacy). */
+function sendKeyTs(scopeHex: string, epoch: number, key: Uint8Array): number | undefined {
+  for (const e of channelKeys.ring.entriesAt(scopeHex, epoch)) {
+    const same = e.key.length === key.length && e.key.every((b, i) => b === key[i]);
+    e.key.fill(0);
+    if (same) return e.pair?.keyTs;
+  }
+  return undefined;
+}
+
+/** Pending staggered activation rotations, per channel. */
+const pqRotationTimers = new Map<number, ReturnType<typeof setTimeout>>();
+
+/**
+ * A channel activation rotation triggered by opening the channel or by
+ * background work waits `pqRotationStaggerMs(scope, wallet)` (spreads the
+ * members over 10 min), then re-checks whether someone already rotated; a
+ * user send rotates at once (see `ensureKeyInternal`).
+ */
+function schedulePqRotation(wallet: string, channelId: number, scope: Uint8Array, isPrivate?: boolean): void {
+  if (pqRotationTimers.has(channelId)) return;
+  const delay = pqRotationStaggerMs(scope, wallet);
+  e2elog('channel: key predates the post-quantum activation — rotation scheduled', { channelId, delayMs: delay });
+  pqRotationTimers.set(channelId, setTimeout(() => {
+    pqRotationTimers.delete(channelId);
+    void (async () => {
+      const g = await guardedCtx();
+      if (!g || g.ctx.wallet !== wallet) return;
+      const scopeHex = toHex(scope);
+      const hi = await nodeHighest(channelId, g.guard).catch(() => null);
+      if (!hi) return;
+      const tf = trustedFinalKey(scopeHex, hi.epoch + EPOCH_HEADROOM);
+      // Someone else may have rotated meanwhile: only rotate if still needed,
+      // and only above the TRUSTED final key (never pushed by an unverified one).
+      if (tf && predatesPqActivation(channelId, tf.keyTs)) void rotateChannelKey(channelId, tf.epoch + 1, isPrivate);
+    })().catch(() => undefined);
+  }, delay));
 }
 
 /**
@@ -1330,6 +1417,16 @@ async function ensureKeyInternal(
     }
     switch (plan.kind) {
       case 'send':
+        // Post-quantum activation rotation (protocol §8.1.6, web 0.89.0): a
+        // private channel never sends under a key established before the
+        // activation (the PQ floor) — it moves to epoch + 1 first, at once
+        // (a user send is never staggered).
+        if (predatesPqActivation(channelId, sendKeyTs(scopeHex, plan.epoch, plan.key))) {
+          plan.key.fill(0);
+          e2elog('channel send: key predates the post-quantum activation — rotating', { channelId, epoch: plan.epoch });
+          void rotateChannelKey(channelId, plan.epoch + 1, isPrivate);
+          return 'rekeying';
+        }
         void coverChannelMembers(channelId, isPrivate);
         return { convKey: plan.key, epoch: plan.epoch, ctx, guard };
       case 'adopt':
