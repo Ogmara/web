@@ -5,6 +5,13 @@ All notable changes to the Ogmara web application will be documented in this fil
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.89.2] - 2026-12-24
+
+### Fixed
+
+- The verification cost panel showed about 4.4 KLV network fee; it is about
+  11 KLV. The verification fee itself was already read live and correct.
+
 ## [0.89.1] - 2026-12-24
 
 ### Fixed

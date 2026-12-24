@@ -623,7 +623,7 @@ export interface RegisterOptions {
 /**
  * Register ("verify") a wallet on the Ogmara smart contract.
  *
- * Costs the Klever network fee (~4.4 KLV in kAppFee + bandwidth) PLUS the
+ * Costs the Klever network fee (~11 KLV in kAppFee + bandwidth) PLUS the
  * on-chain registration fee, if governance has set one. Read the latter from
  * the connected node rather than assuming a value.
  *
