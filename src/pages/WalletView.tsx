@@ -34,6 +34,7 @@ import {
   registerUser,
   delegateDevice,
   revokeDevice,
+  waitForTxResult,
 } from '../lib/klever';
 import { navigate } from '../lib/router';
 
@@ -46,9 +47,24 @@ export const WalletView: Component = () => {
   const [error, setError] = createSignal('');
   const [txPending, setTxPending] = createSignal(false);
   const [txResult, setTxResult] = createSignal<string | null>(null);
+  // Broadcast is not success: the contract can still refuse the call.
+  const [txConfirmed, setTxConfirmed] = createSignal(false);
+
+  /** Show a broadcast transaction, then its on-chain result: false = none yet; throws if it failed. */
+  const trackTx = async (txHash: string): Promise<boolean> => {
+    setTxConfirmed(false);
+    setTxResult(txHash);
+    try {
+      const confirmed = await waitForTxResult(txHash);
+      setTxConfirmed(confirmed);
+      return confirmed;
+    } catch (e) {
+      setTxResult(null);
+      throw e;
+    }
+  };
   const [showDelegation, setShowDelegation] = createSignal(false);
   const [delegateKeyInput, setDelegateKeyInput] = createSignal('');
-  const [delegatePermissions, setDelegatePermissions] = createSignal(0x07); // all permissions
   const [revokeKeyInput, setRevokeKeyInput] = createSignal('');
 
   const handleGenerate = async () => {
@@ -97,6 +113,7 @@ export const WalletView: Component = () => {
     setTxPending(true);
     setTxResult(null);
     try {
+      const registering = walletAddress();
       const signer = getSigner();
       if (!signer) throw new Error('No signer available');
       // Use the SAME cost the panel displayed. Re-fetching here would let a
@@ -108,8 +125,8 @@ export const WalletView: Component = () => {
         feeAtomic: cost.known ? cost.feeAtomic : undefined,
         viaNode: cost.operatorAddress ?? undefined,
       });
-      setTxResult(txHash);
-      setRegistrationStatus(true);
+      // The account may have been switched while waiting; the status is global.
+      if ((await trackTx(txHash)) && walletAddress() === registering) setRegistrationStatus(true);
     } catch (e: any) {
       setError(e.message);
     } finally {
@@ -119,14 +136,16 @@ export const WalletView: Component = () => {
 
   const handleDelegate = async () => {
     setError('');
+    const key = delegateKeyInput().trim();
+    if (!/^[0-9a-fA-F]{64}$/.test(key)) {
+      setError(t('wallet_device_key_invalid'));
+      return;
+    }
     setTxPending(true);
+    setTxResult(null);
     try {
-      const txHash = await delegateDevice(
-        delegateKeyInput().trim(),
-        delegatePermissions(),
-        0, // permanent
-      );
-      setTxResult(txHash);
+      const txHash = await delegateDevice(key);
+      await trackTx(txHash);
       setDelegateKeyInput('');
     } catch (e: any) {
       setError(e.message);
@@ -137,10 +156,16 @@ export const WalletView: Component = () => {
 
   const handleRevoke = async () => {
     setError('');
+    const key = revokeKeyInput().trim();
+    if (!/^[0-9a-fA-F]{64}$/.test(key)) {
+      setError(t('wallet_device_key_invalid'));
+      return;
+    }
     setTxPending(true);
+    setTxResult(null);
     try {
-      const txHash = await revokeDevice(revokeKeyInput().trim());
-      setTxResult(txHash);
+      const txHash = await revokeDevice(key);
+      await trackTx(txHash);
       setRevokeKeyInput('');
     } catch (e: any) {
       setError(e.message);
@@ -164,11 +189,11 @@ export const WalletView: Component = () => {
 
       <Show when={txResult()}>
         <div class="wallet-success">
-          {t('onchain_tx_confirmed')}: <code>{txResult()!.slice(0, 16)}...</code>
+          {t(txConfirmed() ? 'onchain_tx_confirmed' : 'onchain_tx_pending')}: <code>{txResult()!.slice(0, 16)}...</code>
         </div>
       </Show>
 
-      <Show when={txPending()}>
+      <Show when={txPending() && !txResult()}>
         <div class="wallet-pending">{t('onchain_tx_pending')}</div>
       </Show>
 
@@ -281,41 +306,7 @@ export const WalletView: Component = () => {
                 value={delegateKeyInput()}
                 onInput={(e) => setDelegateKeyInput(e.currentTarget.value)}
               />
-              <div class="permission-checkboxes">
-                <label>
-                  <input
-                    type="checkbox"
-                    checked={(delegatePermissions() & 0x01) !== 0}
-                    onChange={(e) => {
-                      const p = delegatePermissions();
-                      setDelegatePermissions(e.currentTarget.checked ? p | 0x01 : p & ~0x01);
-                    }}
-                  />
-                  Messages
-                </label>
-                <label>
-                  <input
-                    type="checkbox"
-                    checked={(delegatePermissions() & 0x02) !== 0}
-                    onChange={(e) => {
-                      const p = delegatePermissions();
-                      setDelegatePermissions(e.currentTarget.checked ? p | 0x02 : p & ~0x02);
-                    }}
-                  />
-                  Channels
-                </label>
-                <label>
-                  <input
-                    type="checkbox"
-                    checked={(delegatePermissions() & 0x04) !== 0}
-                    onChange={(e) => {
-                      const p = delegatePermissions();
-                      setDelegatePermissions(e.currentTarget.checked ? p | 0x04 : p & ~0x04);
-                    }}
-                  />
-                  Profile
-                </label>
-              </div>
+              <p class="wallet-hint">{t('wallet_delegate_full_access')}</p>
               <button
                 class="wallet-btn primary"
                 onClick={handleDelegate}
@@ -512,17 +503,9 @@ export const WalletView: Component = () => {
           font-size: var(--font-size-sm);
           margin-bottom: var(--spacing-sm);
         }
-        .permission-checkboxes {
-          display: flex;
-          gap: var(--spacing-md);
-          margin-bottom: var(--spacing-sm);
+        .wallet-hint {
           font-size: var(--font-size-sm);
-        }
-        .permission-checkboxes label {
-          display: flex;
-          align-items: center;
-          gap: var(--spacing-xs);
-          cursor: pointer;
+          margin-bottom: var(--spacing-sm);
         }
       `}</style>
     </div>
