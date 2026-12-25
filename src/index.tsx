@@ -8,7 +8,7 @@ import { initWs, wsIsActive } from './lib/ws';
 import { detectKleverExtension, setContractAddress, setKleverNetwork, resolveNetworkReadyFallback } from './lib/klever';
 import { detectK5, checkK5Callback } from './lib/k5';
 import { getActiveSigner } from './lib/signerRef';
-import { getClient, bootstrapNodeSelection, resetClient, getClientNodeUrl } from './lib/api';
+import { getClient, bootstrapNodeSelection, getCurrentNodeUrl, scheduleRecheck, resetClient, getClientNodeUrl } from './lib/api';
 import { decideNodeNetwork, networkPinned, pinSavedNetwork, previousNetwork, takeNetworkAdoption } from './lib/clientNetwork';
 import { migrateVaultMarkers } from './lib/vaultMarkers';
 import { installNetworkActivityTracker } from './lib/network-activity';
@@ -95,8 +95,10 @@ function loadNodeConfig(attempt = 0): void {
 
 // Bootstrap node selection (v0.36.0+ / spec 5 §1.1): land on the
 // pinned default if set and reachable, otherwise pick the lowest-
-// ping candidate. Runs BEFORE auth / networkStats so those fetches
+// ping candidate (the node used last is kept while none is clearly
+// faster). Runs BEFORE auth / networkStats so those fetches
 // hit the chosen node — no reload needed mid-boot.
+const firstStart = !getCurrentNodeUrl();
 bootstrapNodeSelection()
   .catch(() => { /* leave nodeUrl as-is; downstream catches will handle */ })
   .finally(() => {
@@ -115,6 +117,7 @@ bootstrapNodeSelection()
     import('./lib/media').then(({ refreshMediaCapability }) => {
       refreshMediaCapability();
     }).catch(() => { /* non-critical */ });
+    if (firstStart && getCurrentNodeUrl()) scheduleRecheck();
   });
 
 // Disable native browser context menu globally so only in-app right-click menus appear.

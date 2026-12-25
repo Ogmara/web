@@ -5,6 +5,24 @@ All notable changes to the Ogmara web application will be documented in this fil
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.90.1] - 2026-12-25
+
+### Fixed
+
+- **A first start could be slow and end up on a far-away node.** The app no longer waits
+  longer than 3 s for a node that does not answer (before: 5 s), and it searches once
+  instead of twice. After a first start it looks once more and moves to another node
+  when that one is clearly faster.
+- **A saved node that is gone no longer delays the start by 10 s or more.**
+- A node that starts to answer and then stalls no longer blocks the search until the app
+  is restarted.
+- **The fastest node is measured more reliably.** Each node was timed once, including the
+  connection setup, so one lost packet could make the nearest node look like the slowest.
+  Each node that answers is now timed twice and the better time counts. The times in the
+  node list are therefore often lower than before.
+- **The node used last is kept at the next start** unless another one is at least 50 ms
+  faster. Before, two almost equally fast nodes could take turns at every start.
+
 ## [0.90.0] - 2026-12-25
 
 ### Added

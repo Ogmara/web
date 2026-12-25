@@ -8,8 +8,8 @@
  * (with an explanation) and render a friendly "hosted on another node"
  * placeholder for images that fail to load.
  *
- * Node switches trigger a full reload (see `api.ts::switchNode`), so a single
- * boot-time fetch is enough.
+ * Fetched at boot, and again when the app itself moves to another node after a
+ * first start (`api.ts::recheckNode`). A switch by the user reloads the page.
  */
 
 import { createSignal } from 'solid-js';
