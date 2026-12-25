@@ -9,6 +9,8 @@ import { getActiveSigner } from './signerRef';
 import { allowNetworkAdoption, clientNetwork, expectedNetwork, networkPinned, savedNetwork } from './clientNetwork';
 
 let client: OgmaraClient | null = null;
+/** The node URL setting `client` was created with. */
+let clientUrl = '';
 
 /**
  * Reactive mirror of the active node URL. localStorage reads aren't reactive
@@ -113,6 +115,7 @@ function resolveNodeUrl(): string {
  */
 export function getClient(): OgmaraClient {
   if (!client) {
+    clientUrl = getCurrentNodeUrl();
     // `expectedNetwork` (web 0.88.0): once the configured network is pinned, a
     // node reporting another one is refused before anything is signed for it.
     client = new OgmaraClient({ nodeUrl: resolveNodeUrl(), expectedNetwork: expectedNetwork() });
@@ -120,6 +123,14 @@ export function getClient(): OgmaraClient {
     if (signer) client.withSigner(signer);
   }
   return client;
+}
+
+/**
+ * The node the shared client really talks to. The `nodeUrl` setting can
+ * already name another one: changed in Settings, or by another tab.
+ */
+export function getClientNodeUrl(): string {
+  return client ? clientUrl : getCurrentNodeUrl();
 }
 
 /** Reset the client (e.g., when node URL changes). */
@@ -296,7 +307,7 @@ const MAX_NETWORK_PROBES = 6;
  * Unreachable or unparseable = false.
  */
 async function onConfiguredNetwork(url: string): Promise<boolean> {
-  if (!networkPinned() && savedNetwork() === null) return true;
+  if (!networkPinned() && savedNetwork() === null) return true; // clientNetwork() reads a saved, not yet pinned value live
   try {
     const h = await new OgmaraClient({ nodeUrl: url, timeout: 3000 }).health();
     return h.network === clientNetwork();

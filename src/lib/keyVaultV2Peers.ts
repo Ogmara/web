@@ -3,7 +3,8 @@
  * §8.5.1 "Confirmation", decision D34).
  *
  * `n` = how many other nodes in the client's node list last reported
- * `key_vault_v2` in `/health` (persisted per URL in `kv2Nodes`; a node that
+ * `key_vault_v2` in `/health` ON THE CONFIGURED NETWORK (persisted per network
+ * and URL in `kv2Nodes`, a node of the other network never counts; one that
  * can't be reached now still counts and answers nothing). The reachable ones
  * are asked `GET /api/v1/key-vault-v2` with the same peer selection, privacy
  * and timeout rules as the 3-node `key-commitment` check (no private hosts,
@@ -13,11 +14,13 @@
  * confirmation.
  */
 import { OgmaraClient, validateNodeUrl, type Health, type KeyVaultV2Response } from '@ogmara/sdk';
-import { getCurrentNodeUrl, getKnownNodes } from './api';
+import { getClientNodeUrl, getKnownNodes } from './api';
 import { getSigner } from './auth';
 import { clientNetwork } from './clientNetwork';
 import { MAX_PEER_NODES, PEER_TIMEOUT_MS, peerHostAllowed, readBodyCapped } from './epochWiring';
 import { getSetting, setSetting } from './settings';
+import { noteKv2Node } from './vaultMarkers';
+import { lookOfFailure, surveyKv2Nodes } from './kv2Survey';
 import type { PeerAnswer } from './keyVaultV2Core';
 
 /**
@@ -26,27 +29,20 @@ import type { PeerAnswer } from './keyVaultV2Core';
  * 64 KiB header.
  */
 const PEER_V2_BODY_MAX_BYTES = 10 * 1024 * 1024;
-/** Entries kept in the per-node feature record. */
-const KV2_NODES_MAX = 64;
 
 const norm = (u: string) => u.replace(/\/+$/, '').toLowerCase();
 
-/** Record what `url`'s `/health` said about `key_vault_v2`. */
-export function noteNodeVaultV2(url: string, health: Pick<Health, 'features'> | null): void {
+/** Record what `url`'s `/health` said about `key_vault_v2`, under the network it reported. */
+export function noteNodeVaultV2(url: string, health: Pick<Health, 'features' | 'network'> | null): void {
   if (!url || !health) return;
-  const key = norm(url);
   const has = Array.isArray(health.features) && health.features.includes('key_vault_v2');
-  const cur = { ...(getSetting('kv2Nodes') ?? {}) } as Record<string, number>;
-  if (has) cur[key] = Date.now();
-  else if (key in cur) delete cur[key];
-  else return;
-  const entries = Object.entries(cur).sort((a, b) => b[1] - a[1]).slice(0, KV2_NODES_MAX);
-  setSetting('kv2Nodes', Object.fromEntries(entries));
+  const next = noteKv2Node(getSetting('kv2Nodes') ?? {}, norm(url), health.network, has, Date.now());
+  if (next) setSetting('kv2Nodes', next);
 }
 
 /** The other nodes to consider (validated, no private hosts, current node excluded). */
 function otherNodes(): string[] {
-  const current = norm(getCurrentNodeUrl() || '');
+  const current = norm(getClientNodeUrl() || '');
   const out: string[] = [];
   for (const raw of getKnownNodes()) {
     const u = typeof raw === 'string' ? validateNodeUrl(raw) : null;
@@ -84,27 +80,28 @@ async function askPeer(url: string): Promise<PeerAnswer> {
 
 /**
  * The D34 confirmation: refresh the feature record of the other known nodes,
- * then ask up to {@link MAX_PEER_NODES} of those that reported `key_vault_v2`.
+ * then ask up to {@link MAX_PEER_NODES} (plus as many second URLs) of those that reported `key_vault_v2`.
  */
 export async function confirmV2AbsentOnPeers(): Promise<{ n: number; answers: PeerAnswer[] }> {
-  const others = otherNodes();
-  // Refresh the record for the nodes we may ask (bounded: a few health reads).
-  await Promise.all(
-    others.slice(0, MAX_PEER_NODES * 2).map(async (u) => {
+  return surveyKv2Nodes<PeerAnswer>(otherNodes(), MAX_PEER_NODES, {
+    network: clientNetwork(),
+    norm,
+    record: () => getSetting('kv2Nodes') ?? {},
+    homeId: async () => (await new OgmaraClient({ nodeUrl: getClientNodeUrl(), timeout: PEER_TIMEOUT_MS }).health()).node_id ?? null,
+    look: async (u) => {
+      let h: Health;
       try {
-        const h = await new OgmaraClient({ nodeUrl: u, timeout: PEER_TIMEOUT_MS }).health();
-        // A node on another network is not one of ours: never counted.
-        if (h.network !== clientNetwork()) return;
-        noteNodeVaultV2(u, h);
-      } catch {
-        /* unreachable: its last report stands (it still counts, answers nothing) */
+        h = await new OgmaraClient({ nodeUrl: u, timeout: PEER_TIMEOUT_MS }).health();
+      } catch (e) {
+        return lookOfFailure(e);
       }
-    }),
-  );
-  const rec = getSetting('kv2Nodes') ?? {};
-  const kv2 = others.filter((u) => norm(u) in rec);
-  const answers = await Promise.all(
-    kv2.slice(0, MAX_PEER_NODES).map((u) => askPeer(u).catch((): PeerAnswer => ({ kind: 'deny' }))),
-  );
-  return { n: kv2.length, answers };
+      try {
+        noteNodeVaultV2(u, h);
+        return { id: h.node_id ?? null };
+      } catch {
+        return 'unknown'; // it answered but could not be recorded (storage full)
+      }
+    },
+    ask: (u) => askPeer(u).catch((): PeerAnswer => ({ kind: 'deny' })),
+  });
 }

@@ -42,7 +42,7 @@ import {
 import { getSetting, setSetting } from './settings';
 import { signMessage } from './klever';
 import { getActiveSigner } from './signerRef';
-import { getClient, getCurrentNodeUrl, getKnownNodes } from './api';
+import { getClient, getClientNodeUrl, getKnownNodes } from './api';
 import { OgmaraClient, validateNodeUrl } from '@ogmara/sdk';
 import { clientNetwork } from './clientNetwork';
 import { MAX_PEER_NODES, PEER_TIMEOUT_MS, peerHostAllowed } from './epochWiring';
@@ -239,7 +239,7 @@ const ROTATE_MIN_GAP_MS = 24 * 3_600_000;
  */
 async function revokeConfirmedByPeer(wallet: string, envelope: Uint8Array, stillOurs: () => boolean): Promise<boolean> {
   const norm = (u: string) => u.replace(/\/+$/, '').toLowerCase();
-  const current = norm(getCurrentNodeUrl() || '');
+  const current = norm(getClientNodeUrl() || '');
   const peers: string[] = [];
   for (const raw of getKnownNodes()) {
     const u = typeof raw === 'string' ? validateNodeUrl(raw) : null;

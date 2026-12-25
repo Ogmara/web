@@ -69,7 +69,7 @@ import {
   type VerifiedChannelKeyWrap,
 } from '@ogmara/sdk';
 import { decode } from '@msgpack/msgpack';
-import { getClient, getKnownNodes, getCurrentNodeUrl } from './api';
+import { getClient, getKnownNodes, getClientNodeUrl } from './api';
 import { getSigner, walletAddress } from './auth';
 import { e2elog, withRetry } from './e2eDebug';
 import {
@@ -751,7 +751,7 @@ function peerReaders(ctx: DeviceCtx, channelId: number): Array<(epoch: number) =
   const signer = ctx.signer;
   if (!signer) return [];
   const norm = (u: string) => u.replace(/\/+$/, '').toLowerCase();
-  const current = norm(getCurrentNodeUrl() || '');
+  const current = norm(getClientNodeUrl() || '');
   const urls: string[] = [];
   for (const raw of getKnownNodes()) {
     const u = typeof raw === 'string' ? validateNodeUrl(raw) : null;

@@ -29,31 +29,6 @@ export interface Settings {
   /** Cached enc-key binding marker "v2:wallet:enc_pub" to avoid re-publishing (§2.4). */
   encKeyBound: string;
   /**
-   * Key-vault marker (§2.5): holds the wallet address once this device has
-   * opened or published that wallet's key vault. A later 404 for the vault is
-   * then "the node has no copy", not "empty" — backups pause instead of
-   * overwriting the real vault with a partial keyring. '' = never seen.
-   */
-  keyVaultSeen: string;
-  /**
-   * Key vault v2 marker (web 0.88.0, clients §8.5.1): the wallet address once
-   * this device has opened or published that wallet's v2 vault. A later v2
-   * 404 is then `blocked:missing`, never a reason to mint a new vault.
-   */
-  keyVaultV2Seen: string;
-  /**
-   * Id (hex) of the v2 recovery-code slot this device created or opened with
-   * (clients §8.5.1 "Recovery-slot marker"): if it disappears from the remote
-   * header the user is told the code no longer works. '' = none.
-   */
-  keyVaultV2RecoverySlot: string;
-  /**
-   * One-time "create a recovery code" nudge after the first v1 → v2
-   * migration (web 0.88.0): '' never offered, 'pending' shown until
-   * dismissed, 'done' dismissed or acted on.
-   */
-  keyVaultV2Nudge: '' | 'pending' | 'done';
-  /**
    * Stable per-install device id (32-byte hex) for the BUILT-IN wallet E2E model
    * (§2.4). Minted once; the public device identifier other users wrap keys to.
    * External (Extension/K5) wallets use their delegated device signing key instead.
@@ -126,8 +101,8 @@ export interface Settings {
   kleverNetworkPinned: boolean;
 
   /**
-   * Nodes that last reported `key_vault_v2` in `/health` (web 0.88.0): node
-   * URL → time (ms) of that report; a node that last reported WITHOUT it is
+   * Nodes that last reported `key_vault_v2` in `/health` (web 0.88.0):
+   * `<network>|<node URL>` → time (ms) of that report; a node that last reported WITHOUT it is
    * absent. Read by the vault v2 first-mint rule (D34: `n` counts these
    * nodes, reachable or not). Browser-scoped (a node's features are not
    * per account), capped.
@@ -155,10 +130,6 @@ const defaults: Settings = {
   nodeUrl: '',
   deviceRegistered: '',
   encKeyBound: '',
-  keyVaultSeen: '',
-  keyVaultV2Seen: '',
-  keyVaultV2RecoverySlot: '',
-  keyVaultV2Nudge: '',
   deviceId: '',
   pushGatewayUrl: '',
   defaultLandingView: 'chat',
@@ -198,12 +169,7 @@ const PER_WALLET: ReadonlySet<keyof Settings> = new Set([
   'deviceRegistered',
   'encKeyBound',
   'deviceId',
-  // Whether this device has seen the wallet's key vault (keyVault.ts).
-  'keyVaultSeen',
-  // Vault v2 (web 0.88.0): seen marker and our recovery-slot id.
-  'keyVaultV2Seen',
-  'keyVaultV2RecoverySlot',
-  'keyVaultV2Nudge',
+  // The key-vault markers are per account AND network: see vaultMarkers.ts.
 ] as (keyof Settings)[]);
 
 /** Whether a key is account-scoped rather than browser-scoped. */
