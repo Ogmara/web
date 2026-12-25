@@ -8,6 +8,7 @@ import { getClient } from '../lib/api';
 import { uploadSettings, downloadSettings } from '../lib/settings-sync';
 import { enablePush, disablePush } from '../lib/push';
 import { allowNetworkAdoption } from '../lib/clientNetwork';
+import { keepNodeOfUser } from '../lib/api';
 import { RecoveryCodeSettings } from '../components/RecoveryCodeSettings';
 
 const LANGUAGE_NAMES: Record<string, string> = {
@@ -24,6 +25,8 @@ export const SettingsView: Component = () => {
   const [theme, setThemeState] = createSignal(getTheme());
   const [lang, setLang] = createSignal(currentLanguage());
   const [nodeUrl, setNodeUrl] = createSignal(getSetting('nodeUrl'));
+  /** What the field showed last: the app may have moved to another node since. */
+  let shownNodeUrl = nodeUrl();
   const [compact, setCompact] = createSignal(getSetting('compactLayout'));
   const [mediaAutoload, setMediaAutoload] = createSignal(getSetting('mediaAutoload') || 'always');
   const [sounds, setSounds] = createSignal(getSetting('notificationSound'));
@@ -338,8 +341,10 @@ export const SettingsView: Component = () => {
           placeholder="http://localhost:41721"
           onInput={(e) => setNodeUrl(e.currentTarget.value)}
           onBlur={() => {
-            if (nodeUrl() === getSetting('nodeUrl')) return;
+            if (nodeUrl() === shownNodeUrl) return; // not changed by the user
+            shownNodeUrl = nodeUrl();
             setSetting('nodeUrl', nodeUrl());
+            keepNodeOfUser();
             // An explicit node choice may move the pinned network (web 0.88.0).
             allowNetworkAdoption(nodeUrl());
           }}
