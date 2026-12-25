@@ -49,9 +49,35 @@ function ogmaraDevProxy(): Plugin {
   };
 }
 
+/**
+ * Fail the build when output chunks import each other in a circle. One of them
+ * then runs before the other has defined its exports, which can throw
+ * "Cannot access 'x' before initialization" before anything is rendered. The
+ * type check, the unit tests and the bundler all pass in that case.
+ */
+function failOnCircularChunks(): Plugin {
+  return {
+    name: 'ogmara-fail-on-circular-chunks',
+    generateBundle(_options, bundle) {
+      const done = new Set<string>();
+      const visit = (file: string, trail: string[]): void => {
+        if (trail.includes(file)) {
+          this.error(`Circular chunks: ${[...trail.slice(trail.indexOf(file)), file].join(' -> ')}`);
+        }
+        const chunk = bundle[file];
+        if (done.has(file) || chunk?.type !== 'chunk') return;
+        for (const dep of chunk.imports) visit(dep, [...trail, file]);
+        done.add(file);
+      };
+      for (const file of Object.keys(bundle)) visit(file, []);
+    },
+  };
+}
+
 export default defineConfig(({ mode }) => ({
   plugins: [
     solidPlugin(),
+    failOnCircularChunks(),
     ...(mode === 'development' ? [ogmaraDevProxy()] : []),
   ],
   base: '/app/',

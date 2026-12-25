@@ -37,7 +37,7 @@ export function pinClientNetwork(network: 'mainnet' | 'testnet'): void {
 }
 
 /** The network value saved by an earlier release, or null when none is stored. */
-function savedNetwork(): string | null {
+export function savedNetwork(): string | null {
   try {
     return localStorage.getItem('ogmara.kleverNetwork');
   } catch {

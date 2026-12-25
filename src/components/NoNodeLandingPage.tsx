@@ -16,7 +16,7 @@
 import { Component, createSignal, Show, onMount, onCleanup } from 'solid-js';
 import { pingNode, validateNodeUrl } from '@ogmara/sdk';
 import { t } from '../i18n/init';
-import { getLastBootstrapResult, switchNode, bootstrapNodeSelection } from '../lib/api';
+import { activeNodeUrl, getLastBootstrapResult, switchNode, bootstrapNodeSelection } from '../lib/api';
 
 const OFFICIAL_SITE = 'https://ogmara.org';
 
@@ -56,15 +56,24 @@ export const NoNodeLandingPage: Component = () => {
     switchNode(validated);
   };
 
+  /**
+   * Look for a node again. The boot sequence (auth, socket, network pin, media
+   * probe) has already run without one, so reload to run it with the node that
+   * was found, which is saved by then. Returns whether a reload is under way.
+   */
+  const retryDiscovery = async (): Promise<boolean> => {
+    await bootstrapNodeSelection().catch(() => {});
+    if (!activeNodeUrl()) return false;
+    window.location.reload();
+    return true;
+  };
+
   const handleRetry = async () => {
     if (retrying()) return;
     setRetrying(true);
     setError('');
     try {
-      await bootstrapNodeSelection();
-      // If a node was found, `bootstrapNodeSelection` lands it via
-      // switchNodeSilent → `activeNodeUrl()` updates → the App gate swaps this
-      // screen out for the real app. If not, we stay here.
+      await retryDiscovery();
     } finally {
       setRetrying(false);
     }
@@ -72,15 +81,14 @@ export const NoNodeLandingPage: Component = () => {
 
   // Auto-retry discovery with exponential backoff while we're in the "no node
   // found" terminal state (spec 05-clients §1.1). Self-heals: when a node comes
-  // online, bootstrap lands it, `activeNodeUrl()` flips, and the App gate
-  // unmounts this screen — onCleanup then clears the timer.
+  // online, `retryDiscovery` lands it and reloads into the app.
   let retryTimer: ReturnType<typeof setTimeout> | null = null;
   let backoff = 5000;
   onMount(() => {
     const tick = async () => {
       // Skip while boot is still on its first pass, or a manual retry is running.
       if (getLastBootstrapResult() !== null && !retrying()) {
-        await bootstrapNodeSelection().catch(() => {});
+        if (await retryDiscovery()) return;
       }
       backoff = Math.min(Math.round(backoff * 1.8), 60000);
       retryTimer = setTimeout(tick, backoff);

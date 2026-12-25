@@ -5,6 +5,26 @@ All notable changes to the Ogmara web application will be documented in this fil
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.89.3] - 2026-12-25
+
+### Fixed
+
+- On a first visit the news feed could show an error right after the first node
+  was found, because the first requests still went out without a node address.
+- On a first visit the status bar stayed on "Loading" until a reload.
+- After connecting a wallet or relinking a device, live direct messages only
+  arrived after a reload.
+- After disconnecting a wallet, the live connection stayed signed in as that
+  wallet until a reload. It is now replaced by an anonymous one.
+- A browser that saved testnet before 0.88.0 could be put on a mainnet node for
+  one session.
+- When a node was only found by a retry, the app opened without live updates
+  and without fixing its network. It now reloads once with the node it found.
+
+### Changed
+
+- The build now fails if its output files import each other in a circle.
+
 ## [0.89.2] - 2026-12-24
 
 ### Fixed

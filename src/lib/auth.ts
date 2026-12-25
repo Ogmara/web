@@ -154,6 +154,14 @@ export async function initAuth(): Promise<void> {
   }
 }
 
+/** Reopen the live connection with the wallet just connected; without this it
+ *  stays anonymous and gets no live direct messages until the next reload. */
+function reopenSocket(): void {
+  void import('./ws')
+    .then(({ initWs }) => initWs(getActiveSigner() ?? undefined))
+    .catch(() => { /* live updates are optional */ });
+}
+
 /** Connect with a hex-encoded private key (import). */
 export async function connectWithKey(hexKey: string): Promise<string> {
   const address = await vaultStore(hexKey);
@@ -171,6 +179,7 @@ export async function connectWithKey(hexKey: string): Promise<string> {
   setSetting('walletSource', 'builtin');
   setSetting('walletAddress', address);
   setAuthStatus('ready');
+  reopenSocket();
   checkRegistrationStatus();
   // Publish this built-in wallet's device encryption-key binding (E2E P0, §2.4)
   // so peers can wrap DM keys to it. Best-effort + idempotent; retries next login.
@@ -199,6 +208,7 @@ export async function generateWallet(): Promise<string> {
   setSetting('walletSource', 'builtin');
   setSetting('walletAddress', address);
   setAuthStatus('ready');
+  reopenSocket();
   checkRegistrationStatus();
   // Publish this built-in wallet's device encryption-key binding (E2E P0, §2.4).
   void ensureDeviceEncBinding(address).catch((e) =>
@@ -361,6 +371,7 @@ export async function connectKleverExtension(extensionAddress: string): Promise<
   setSetting('walletSource', 'klever-extension');
   setSetting('walletAddress', extensionAddress);
   setAuthStatus('ready');
+  reopenSocket();
   checkRegistrationStatus();
   verifyDeviceMapping();
 
@@ -567,6 +578,9 @@ export async function disconnectWallet(): Promise<void> {
   // groups and channel lists surviving into the next wallet.
   if (leaving) wipeWalletScope(leaving);
   setActiveSigner(null);
+  // Swap the signed socket for an anonymous one, or the signed-out page keeps
+  // receiving the departed account's direct messages.
+  reopenSocket();
   // Detach the signer from the shared API client too. The SDK has no
   // "remove signer" call, so drop the instance: the next `getClient()` builds
   // a fresh one with no signer (or the next account's, via attachSigner).
@@ -651,6 +665,8 @@ export async function relinkDevice(): Promise<boolean> {
       await registerDeviceOnNode(signer, wallet);
       setSetting('deviceRegistered', `${wallet}:${signer.deviceAddress}`);
       setL2Address(signer.deviceAddress);
+      // The node ties a socket to a wallet when it signs in, so sign in again.
+      reopenSocket();
       setDeviceMappingFailed(false);
       setDeviceMappingError(null);
       await verifyDeviceMapping();

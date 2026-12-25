@@ -6,7 +6,7 @@ import { createSignal } from 'solid-js';
 import { OgmaraClient, DEFAULT_NODE_URL, discoverAndPingNodes, pingNode, validateNodeUrl, type NodeWithPing } from '@ogmara/sdk';
 import { getSetting, setSetting } from './settings';
 import { getActiveSigner } from './signerRef';
-import { allowNetworkAdoption, clientNetwork, expectedNetwork, networkPinned } from './clientNetwork';
+import { allowNetworkAdoption, clientNetwork, expectedNetwork, networkPinned, savedNetwork } from './clientNetwork';
 
 let client: OgmaraClient | null = null;
 
@@ -206,9 +206,11 @@ export function switchNodeSilent(nodeUrl: string): void {
     return;
   }
   setSetting('nodeUrl', nodeUrl);
-  setActiveNodeUrl(nodeUrl); // keep the reactive label in sync
   addKnownNode(nodeUrl);
   resetClient();
+  // Only after the reset: on a first visit this signal mounts the views at
+  // once, and they would fetch through the old client with its empty node URL.
+  setActiveNodeUrl(nodeUrl);
   // RECONNECT (not just close) the WebSocket so push events follow the new
   // node — but only when a socket is already live. At cold boot the
   // connection is owned by the auth/init path; a concurrent bootstrap
@@ -288,12 +290,13 @@ export function getLastBootstrapResult(): BootstrapResult | null {
 const MAX_NETWORK_PROBES = 6;
 
 /**
- * Whether `url` reports the pinned configured network in `/health` (always
- * true before the first pin: that boot adopts the network). Unreachable or
- * unparseable = false.
+ * Whether `url` reports the configured network in `/health`. Always true on a
+ * first visit (nothing pinned or saved: that boot adopts the network). A network
+ * saved by a release before the pin counts, since this boot will pin it.
+ * Unreachable or unparseable = false.
  */
 async function onConfiguredNetwork(url: string): Promise<boolean> {
-  if (!networkPinned()) return true;
+  if (!networkPinned() && savedNetwork() === null) return true;
   try {
     const h = await new OgmaraClient({ nodeUrl: url, timeout: 3000 }).health();
     return h.network === clientNetwork();
