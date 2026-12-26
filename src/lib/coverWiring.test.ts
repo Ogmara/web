@@ -81,7 +81,7 @@ test('early use only for the very first key of a channel whose only member is us
   const ens = fnBody(crypto, 'async function ensureKeyInternal');
   assert.equal((crypto.match(/onEarlyKey: \(k\) => resolveEarly\(k\)/g) ?? []).length, 1);
   assert.match(ens, /if \(!alone\) \{[\s\S]{0,300}return 'rekeying';/);
-  assert.match(ens, /const \{ targets, incomplete \} = await getChannelTargets\(channelId, hint, ctx\.wallet, guard\);\s*\/\/[^\n]*\n\s*\/\/[^\n]*\n\s*alone = earlyUseAlone\(targets, incomplete, ctx\.wallet\);/);
+  assert.match(ens, /const \{ targets, incomplete, skipped \} = await getChannelTargets\(channelId, hint, ctx\.wallet, guard\);\s*\/\/[^\n]*\n\s*\/\/[^\n]*\n\s*alone = earlyUseAlone\(targets, incomplete \|\| \(skipped \?\? 0\) > 0, ctx\.wallet\);/);
   assert.match(ens, /if \(targetEpoch === 1\)/);
 });
 
@@ -154,6 +154,26 @@ test('device registration never falls back to a device-signed claim and never re
   assert.doesNotMatch(auth, /signer\.signKleverMessage\(new TextEncoder\(\)\.encode\(claimString\)\)/);
   assert.match(auth, /throw new Error\(DEVICE_LINK_SIG_REQUIRED\)/);
   assert.match(auth, /must not ask again\)\.\s*break;/);
+});
+
+test('no join before the device is linked to the wallet (web 0.91.3)', () => {
+  // Auto-join: never while unlinked, never with a wallet prompt, and tracked so it runs once linked.
+  assert.match(chat, /if \(deviceMappingFailed\(\)\) return;\s*void ensureEncryptedChannelMembership\(/);
+  assert.match(chat, /await ensureDeviceLinked\(false\);\s*if \(link !== 'linked' \|\| walletAddress\(\) !== me\) throw/);
+  // Every explicit join asks first: before the first request of each handler.
+  const join = readFileSync(new URL('../pages/ChannelJoinView.tsx', import.meta.url), 'utf8');
+  for (const h of ['handleCreatorHost', 'handlePrivateJoin', 'handleFederateAndJoin', 'handlePublicJoin']) {
+    const at = join.indexOf(`const ${h} = async`);
+    const gate = join.indexOf('await deviceReadyToJoin(changed)', at);
+    const first = join.slice(at).search(/\.(federateChannel|joinChannel)\(/) + at;
+    assert.ok(at > 0 && gate > at && gate < first, h);
+  }
+  // A switch while the wallet popup is open: nothing is sent, stored or attached for the new account.
+  const relink = fnBody(auth, 'export async function relinkDevice');
+  assert.match(relink, /await registerDeviceOnNode\(signer, wallet, current\);\s*if \(!current\(\)\) return false;/);
+  assert.match(relink, /catch \(e: any\) \{\s*if \(!current\(\)\) return false;\s*const errMsg/);
+  const link = fnBody(auth, 'export async function ensureDeviceLinked');
+  assert.match(link, /if \(state !== 'unlinked' \|\| !prompt \|\| walletAddress\(\) !== wallet\) return state;/);
 });
 
 test('own enc key is re-bound when not wallet-bound (policy wired)', () => {

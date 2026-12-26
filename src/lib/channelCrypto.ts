@@ -1493,10 +1493,10 @@ async function ensureKeyInternal(
   let alone = false;
   if (targetEpoch === 1) {
     try {
-      const { targets, incomplete } = await getChannelTargets(channelId, hint, ctx.wallet, guard);
+      const { targets, incomplete, skipped } = await getChannelTargets(channelId, hint, ctx.wallet, guard);
       // Only a COMPLETE member set proves we are alone (an incomplete proof pass
       // may have dropped other members; then the first key waits for FINAL).
-      alone = earlyUseAlone(targets, incomplete, ctx.wallet);
+      alone = earlyUseAlone(targets, incomplete || (skipped ?? 0) > 0, ctx.wallet);
     } catch (e) {
       if (e instanceof AccountChangedError) throw e;
       alone = false;

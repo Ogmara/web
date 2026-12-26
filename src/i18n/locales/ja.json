@@ -430,6 +430,8 @@
   "device_link_open_wallet": "ウォレットを開く",
   "device_link_failed": "デバイスを紐付けできませんでした。Klever 拡張機能を開いて再試行するか、ウォレットページから手動で委任してください。",
   "device_link_sig_required": "デバイスを紐付けるには、ウォレットでの署名が必要です。Klever ウォレットを開いて署名リクエストを承認し、もう一度「デバイスを紐付け」を押してください。",
+  "device_link_join_first": "先にこのデバイスをウォレットにリンクしてください。ウォレットで署名リクエストを承認してから、もう一度参加してください。",
+  "device_link_check_failed": "このデバイスがウォレットにリンクされているか確認できませんでした。しばらくしてからもう一度お試しください。",
   "settings_default_landing": "デフォルト表示",
   "settings_default_landing_chat": "チャット",
   "settings_default_landing_news": "ニュース",

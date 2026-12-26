@@ -22,7 +22,7 @@ import {
 } from './vault';
 import { getClient, awaitNodeUrl, getCurrentNodeUrl, resetClient } from './api';
 import { getSetting, setSetting } from './settings';
-import { signMessage, setBuiltinWalletActive } from './klever';
+import { connectExtension, signMessage, setBuiltinWalletActive } from './klever';
 import { setActiveSigner, getActiveSigner } from './signerRef';
 import { ensureDeviceEncBinding } from './deviceEnc';
 import {
@@ -30,6 +30,7 @@ import {
   wipeWalletScope,
   runWalletScopeMigrationOnce,
   runWalletSwitchResets,
+  getSwitchGeneration,
 } from './walletScope';
 import { markFreshAccount } from './freshAccount';
 
@@ -490,6 +491,8 @@ export const DEVICE_LINK_SIG_REQUIRED = 'wallet-signature-required';
 async function registerDeviceOnNode(
   signer: WalletSigner,
   walletAddress: string,
+  /** Asked after the wallet signed (the popup may stay open for long): false = the account changed, send nothing. */
+  stillCurrent: () => boolean = () => true,
 ): Promise<void> {
   const { claimString, timestamp } = buildDeviceClaim(
     signer.publicKeyHex,
@@ -518,6 +521,8 @@ async function registerDeviceOnNode(
     throw new Error(DEVICE_LINK_SIG_REQUIRED);
   }
   if (!sigHex) throw new Error(DEVICE_LINK_SIG_REQUIRED);
+  // The request below is signed by the client's ACTIVE signer.
+  if (!stillCurrent()) throw new Error('account changed');
 
   console.info(
     `[register] POST /devices/register — sig source: wallet, ` +
@@ -653,16 +658,35 @@ export async function relinkDevice(): Promise<boolean> {
   const source = walletSource();
   const wallet = walletAddress();
   if (source !== 'klever-extension' || !wallet) return false;
+  // Every await below can outlive this account (an open wallet popup, a switch):
+  // then nothing may be written, attached or marked for the one that replaced it.
+  const gen = getSwitchGeneration();
+  const current = () => walletAddress() === wallet && getSwitchGeneration() === gen;
+  // After a page reload the extension can't sign before it is initialized; also
+  // make sure that it has THIS wallet selected.
+  try {
+    const selected = await connectExtension();
+    if (!current()) return false;
+    if (selected !== wallet) throw new Error('Another account is selected in the Klever Extension');
+  } catch (e: any) {
+    if (!current()) return false;
+    setDeviceMappingFailed(true);
+    setDeviceMappingError(e?.message || String(e));
+    return false;
+  }
   // The L2 signer is the device key (its own slot); load or mint one.
   let signer = deviceVaultGetSigner() ?? (await deviceVaultInit());
+  if (!current()) return false;
   if (!signer) signer = await deviceVaultGenerate();
+  if (!current()) return false;
   // Bust the cache so registerDeviceOnNode actually runs
   setSetting('deviceRegistered', '');
   for (let attempt = 0; attempt < 2; attempt++) {
     signer.walletAddress = wallet;
     attachSigner(signer);
     try {
-      await registerDeviceOnNode(signer, wallet);
+      await registerDeviceOnNode(signer, wallet, current);
+      if (!current()) return false;
       setSetting('deviceRegistered', `${wallet}:${signer.deviceAddress}`);
       setL2Address(signer.deviceAddress);
       // The node ties a socket to a wallet when it signs in, so sign in again.
@@ -670,8 +694,9 @@ export async function relinkDevice(): Promise<boolean> {
       setDeviceMappingFailed(false);
       setDeviceMappingError(null);
       await verifyDeviceMapping();
-      return !deviceMappingFailed();
+      return current() && !deviceMappingFailed();
     } catch (e: any) {
+      if (!current()) return false;
       const errMsg = e?.message || String(e);
       const conflict =
         errMsg.includes('409') || errMsg.includes('already linked');
@@ -679,6 +704,7 @@ export async function relinkDevice(): Promise<boolean> {
         // Device key bound to another wallet — mint a fresh one (device slot
         // only; never touches the built-in wallet) and retry.
         signer = await deviceVaultGenerate();
+        if (!current()) return false;
         continue;
       }
       setDeviceMappingFailed(true);
@@ -705,24 +731,31 @@ export async function relinkDevice(): Promise<boolean> {
  *
  * Only meaningful for `klever-extension` and `k5-delegation` modes; built-in
  * wallets sign as themselves and never need a mapping.
+ *
+ * Returns the node's answer: `unknown` when it gave none (network error, or the
+ * account changed while asking).
  */
-export async function verifyDeviceMapping(): Promise<void> {
+export async function verifyDeviceMapping(): Promise<DeviceLinkState> {
   const source = walletSource();
   if (source !== 'klever-extension' && source !== 'k5-delegation') {
     setDeviceMappingFailed(false);
     setDeviceMappingError(null);
-    return;
+    return walletAddress() ? 'linked' : 'unknown';
   }
   const expectedWallet = walletAddress();
   const expectedDevice = l2Address();
-  if (!expectedWallet || !expectedDevice) return;
+  if (!expectedWallet || !expectedDevice) return 'unknown';
+  // An answer for a previous account must not mark the one that replaced it.
+  const changed = () => walletAddress() !== expectedWallet || l2Address() !== expectedDevice;
   try {
     const resp = await getClient().listDevices();
+    if (changed()) return 'unknown';
     const walletMatches = resp.wallet_address === expectedWallet;
     const deviceListed = resp.devices.some((d) => d.device_address === expectedDevice);
     if (walletMatches && deviceListed) {
       setDeviceMappingFailed(false);
       setDeviceMappingError(null);
+      return 'linked';
     } else {
       setDeviceMappingFailed(true);
       setDeviceMappingError(
@@ -730,8 +763,10 @@ export async function verifyDeviceMapping(): Promise<void> {
           ? 'Device key not in wallet device list'
           : 'Node resolved a different wallet for this device key',
       );
+      return 'unlinked';
     }
   } catch (e: any) {
+    if (changed()) return 'unknown';
     // Network errors don't necessarily mean broken mapping — only flip the
     // flag for a clear "unauthorized" signal. Other errors leave existing
     // state untouched.
@@ -739,6 +774,29 @@ export async function verifyDeviceMapping(): Promise<void> {
     if (msg.includes('401') || msg.includes('403')) {
       setDeviceMappingFailed(true);
       setDeviceMappingError(msg);
+      return 'unlinked';
     }
+    return 'unknown';
   }
+}
+
+/** The node's answer to "is this device linked to the connected wallet?". */
+export type DeviceLinkState = 'linked' | 'unlinked' | 'unknown';
+
+/**
+ * Make sure this device is linked to the wallet before it joins a channel.
+ *
+ * An unlinked device acts under its own address (`ogd1…`): the node would record
+ * THAT as the member, nobody could wrap the channel key to it, and the user
+ * would wait for the key forever. `prompt`: ask the wallet to sign the link when
+ * it is missing (only for an explicit user action, never in the background).
+ */
+export async function ensureDeviceLinked(prompt: boolean): Promise<DeviceLinkState> {
+  const wallet = walletAddress();
+  const state = await verifyDeviceMapping();
+  if (state !== 'unlinked' || !prompt || walletAddress() !== wallet) return state;
+  if (walletSource() !== 'klever-extension') return 'unlinked';
+  const ok = await relinkDevice();
+  if (walletAddress() !== wallet) return 'unknown';
+  return ok ? 'linked' : 'unlinked';
 }

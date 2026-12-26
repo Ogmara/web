@@ -430,6 +430,8 @@
   "device_link_open_wallet": "打开钱包",
   "device_link_failed": "无法关联此设备。请打开 Klever 扩展并重试，或在钱包页面手动委托。",
   "device_link_sig_required": "必须由你的钱包签名才能关联此设备。请打开 Klever 钱包，批准签名请求，然后再次点击“关联设备”。",
+  "device_link_join_first": "请先将此设备关联到你的钱包：在钱包中批准签名请求，然后重新加入。",
+  "device_link_check_failed": "无法确认此设备是否已关联到你的钱包。请稍后再试。",
   "settings_default_landing": "默认首页",
   "settings_default_landing_chat": "聊天",
   "settings_default_landing_news": "新闻",

@@ -5,6 +5,18 @@ All notable changes to the Ogmara web application will be documented in this fil
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.91.3] - 2026-12-26
+
+### Fixed
+
+- **Joining an encrypted channel with an unlinked device led to waiting forever for the key.** The
+  join was stored for the device instead of the wallet. The app now makes sure that the device is
+  linked first and asks the wallet to sign when it is not. A channel that is only opened is joined
+  as soon as the device is linked.
+- **"A member's device needs an app update" was shown without a reason.** The member list of a
+  channel can hold a leftover entry of a device that joined before it was linked to its wallet.
+  Such entries are now ignored.
+
 ## [0.91.2] - 2026-12-26
 
 ### Fixed

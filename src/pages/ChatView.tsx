@@ -8,7 +8,7 @@ import { t } from '../i18n/init';
 import { getClient, getCurrentNodeUrl } from '../lib/api';
 import { readCachedMessages, writeCachedMessages, clearCachedMessages, mergeMessages, isAccessRevokedError } from '../lib/messageCache';
 import { avatarUrl } from '../lib/ownAvatar';
-import { authStatus, getSigner, walletAddress, isRegistered } from '../lib/auth';
+import { authStatus, getSigner, walletAddress, isRegistered, deviceMappingFailed, ensureDeviceLinked } from '../lib/auth';
 import { onWsEvent, wsSubscribeChannels, wsUnsubscribeChannels } from '../lib/ws';
 import { canPost, CHANNEL_TYPE_READ_PUBLIC, CHANNEL_TYPE_PRIVATE, type MediaDescriptor } from '@ogmara/sdk';
 import {
@@ -802,7 +802,15 @@ export const ChatView: Component<ChatViewProps> = (props) => {
       cid,
     )) return;
     if (info!.channel!.channel_id !== undefined && info!.channel!.channel_id !== cid) return;
-    void ensureEncryptedChannelMembership(cid, me, (id) => getClient().joinChannel(id));
+    // Never join as an unlinked device: the node would record the device address
+    // as the member and no key could ever be wrapped to it. Tracked, so the join
+    // runs as soon as the device is linked (the banner asks for that).
+    if (deviceMappingFailed()) return;
+    void ensureEncryptedChannelMembership(cid, me, async (id) => {
+      const link = await ensureDeviceLinked(false);
+      if (link !== 'linked' || walletAddress() !== me) throw new Error('device not linked to the wallet');
+      return getClient().joinChannel(id);
+    });
   });
 
   // Per-message decrypted display for private channels, keyed by msg_id. Decryption

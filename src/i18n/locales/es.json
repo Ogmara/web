@@ -430,6 +430,8 @@
   "device_link_open_wallet": "Abrir billetera",
   "device_link_failed": "No se pudo vincular el dispositivo. Abre la extensión Klever e intenta de nuevo, o delega manualmente desde la billetera.",
   "device_link_sig_required": "Tu billetera debe firmar esto para vincular tu dispositivo. Abre tu billetera Klever, aprueba la solicitud de firma y vuelve a pulsar «Vincular dispositivo».",
+  "device_link_join_first": "Vincula primero este dispositivo a tu billetera: aprueba la solicitud de firma en tu billetera y vuelve a unirte.",
+  "device_link_check_failed": "No se pudo comprobar si este dispositivo está vinculado a tu billetera. Inténtalo de nuevo en un momento.",
   "settings_default_landing": "Vista inicial",
   "settings_default_landing_chat": "Chat",
   "settings_default_landing_news": "Noticias",

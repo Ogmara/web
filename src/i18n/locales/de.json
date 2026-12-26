@@ -430,6 +430,8 @@
   "device_link_open_wallet": "Wallet öffnen",
   "device_link_failed": "Verknüpfung fehlgeschlagen. Öffne die Klever Extension und versuche es erneut, oder delegiere manuell über die Wallet-Seite.",
   "device_link_sig_required": "Deine Wallet muss dies signieren, um dein Gerät zu verknüpfen. Öffne deine Klever-Wallet, bestätige die Signaturanfrage und klicke dann erneut auf „Gerät verknüpfen“.",
+  "device_link_join_first": "Verknüpfe dieses Gerät zuerst mit deiner Wallet: Bestätige die Signaturanfrage in deiner Wallet und tritt dann erneut bei.",
+  "device_link_check_failed": "Es konnte nicht geprüft werden, ob dieses Gerät mit deiner Wallet verknüpft ist. Bitte versuche es gleich noch einmal.",
   "settings_default_landing": "Startansicht",
   "settings_default_landing_chat": "Chat",
   "settings_default_landing_news": "News",

@@ -384,6 +384,8 @@ export interface CoverResolution {
   targets: CoverTarget[];
   /** Some members could not be verified because proofs could not be fetched (retry later). */
   incomplete: boolean;
+  /** Listed device addresses that are no targets: somebody is behind them, so we are not alone. */
+  skipped?: number;
 }
 
 const targetKeyOf = (t: { target: string; deviceId: string }) => `${t.target}:${(t.deviceId ?? '').toLowerCase()}`;
@@ -606,11 +608,20 @@ export async function resolveCoverTargets(
 
   if (!priv) {
     const rows: Row[] = [];
+    let skipped = 0;
     for (const m of new Set(members)) {
+      // Only wallets hold keys. A device address (`ogd1…`) is what a join left
+      // behind when the device was not linked to its wallet yet: the node answers
+      // with the WALLET's rows, which never verify for the device address, and
+      // the member would show up as "needs an app update".
+      if (!m.startsWith('klv1')) {
+        skipped++;
+        continue;
+      }
       const keys = await uncoveredRows(m, deps);
       for (const k of keys ?? []) rows.push(toRow(m, k, k.bound === true));
     }
-    return { targets: await withKem(rows, network, deps), incomplete: false };
+    return { targets: await withKem(rows, network, deps), incomplete: false, skipped };
   }
 
   // --- PRIVATE: compute what is still missing FIRST, then verify only those wallets ---

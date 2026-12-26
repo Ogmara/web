@@ -22,7 +22,7 @@ import {
 } from '@ogmara/sdk';
 import { t, currentLanguage } from '../i18n/init';
 import { getClient, getCurrentNodeUrl } from '../lib/api';
-import { authStatus, walletAddress } from '../lib/auth';
+import { authStatus, walletAddress, deviceMappingError, ensureDeviceLinked, DEVICE_LINK_SIG_REQUIRED } from '../lib/auth';
 import { navigate, routePermalink } from '../lib/router';
 import { copyToClipboard } from '../lib/share';
 import { getSwitchGeneration } from '../lib/walletScope';
@@ -334,6 +334,21 @@ export const ChannelJoinView: Component<ChannelJoinProps> = (props) => {
     previewCreator: previewIsCreator(),
   });
 
+  /**
+   * A join must be recorded for the WALLET, so the device has to be linked to it
+   * first (asks the wallet to sign when it is not). Shows why when it is not
+   * possible; returns whether the join may go on.
+   */
+  const deviceReadyToJoin = async (changed: () => boolean): Promise<boolean> => {
+    const link = await ensureDeviceLinked(true);
+    if (changed()) return false;
+    if (link === 'linked') return true;
+    setError(t(link === 'unknown'
+      ? 'device_link_check_failed'
+      : deviceMappingError() === DEVICE_LINK_SIG_REQUIRED ? 'device_link_join_first' : 'device_link_failed'));
+    return false;
+  };
+
   const handleCreatorHost = async () => {
     const me = walletAddress();
     const gen = getSwitchGeneration();
@@ -348,6 +363,7 @@ export const ChannelJoinView: Component<ChannelJoinProps> = (props) => {
     setError('');
     setInviteRejected(false);
     try {
+      if (!(await deviceReadyToJoin(changed))) return;
       // No invite: the creator is authorised by the node's own check and is
       // added as a member by the federate itself (no joinChannel needed).
       await getClient().federateChannel(cid, cn.host);
@@ -390,6 +406,7 @@ export const ChannelJoinView: Component<ChannelJoinProps> = (props) => {
     setError('');
     setInviteRejected(false);
     try {
+      if (!(await deviceReadyToJoin(changed))) return;
       const client = getClient();
       if (cn) {
         // FEDERATE + join: tell THIS (the member's home) node to replicate the
@@ -423,6 +440,9 @@ export const ChannelJoinView: Component<ChannelJoinProps> = (props) => {
     }
   };
 
+  /** Only a channel known to be unencrypted may be joined by an unlinked device (no key to wait for). */
+  const needsLink = () => shownDetail()?.channel.encryption_enabled !== false;
+
   // Public / ReadPublic channels on another node (behaviour unchanged).
   const handleFederateAndJoin = async () => {
     const cn = crossNode();
@@ -436,6 +456,7 @@ export const ChannelJoinView: Component<ChannelJoinProps> = (props) => {
     setJoining(true);
     setError('');
     try {
+      if (needsLink() && !(await deviceReadyToJoin(changed))) return;
       const client = getClient();
       await client.federateChannel(cid, cn.host);
       // The account may have changed during the await: never join (or record
@@ -471,6 +492,7 @@ export const ChannelJoinView: Component<ChannelJoinProps> = (props) => {
       // Authenticated users: send join envelope so the node tracks membership.
       // Best-effort — the channel is readable without it.
       if (me) {
+        if (needsLink() && !(await deviceReadyToJoin(changed))) return;
         try { await getClient().joinChannel(cid); } catch { /* user can still read */ }
       }
       if (changed()) return;

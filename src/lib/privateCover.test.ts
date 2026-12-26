@@ -112,6 +112,14 @@ test('public channel: every listed member, no verification', async () => {
   assert.equal(calls.filter.length, 0);
 });
 
+test('public channel: a leftover device address in the member list is no target (web 0.91.3)', async () => {
+  const calls: Calls = { filter: [], encKeys: [] };
+  const LEFTOVER = 'ogd1' + 'q'.repeat(58);
+  const ts = await resolveCoverTargets(CH, false, deps({ listMembers: async () => [SELF, LEFTOVER, ALICE] }, calls));
+  assert.deepEqual(wallets(ts), [SELF, ALICE].sort());
+  assert.ok(!calls.encKeys.includes(LEFTOVER), 'its keys are not even asked for');
+});
+
 test('private channel: only self + verified members are covered (fail closed)', async () => {
   const calls: Calls = { filter: [], encKeys: [] };
   const ts = await resolveCoverTargets(CH, true, deps({}, calls));
