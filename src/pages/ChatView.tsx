@@ -20,7 +20,7 @@ import { ensureEncryptedChannelMembership } from '../lib/autoJoin';
 import { initialChannelInfoRetry, nextChannelInfoRetry } from '../lib/channelInfoRetry';
 import {
   buildEncryptedChannelMsg, decryptChannelMessage, coverChannelMembers, rotateChannelKey,
-  channelRekeying, channelKeyIssue, channelDevicesNeedingUpdate,
+  channelRekeying, channelKeyIssue, channelDevicesNeedingUpdate, channelKeyWaitMessage, createNewChannelKey,
 } from '../lib/channelCrypto';
 import { isPrivateRangeId, privateHintFor } from '../lib/privateCover';
 import { getWalletScope } from '../lib/walletScope';
@@ -891,6 +891,7 @@ export const ChatView: Component<ChatViewProps> = (props) => {
     node: 'channel_key_issue_node',
     binding: 'channel_key_issue_binding',
     agree: 'channel_key_issue_agree',
+    elsewhere: 'channel_key_elsewhere',
     pq_mismatch: 'pq_node_mismatch',
     pq_node_update: 'pq_node_needs_update',
     pq_required: 'pq_wrap_refused',
@@ -1871,10 +1872,10 @@ export const ChatView: Component<ChatViewProps> = (props) => {
         const built = await buildEncryptedChannelMsg(props.channelId, canEstablishKey(), text, {
           replyTo: options.replyTo, mentions: options.mentions, media,
         }, encFloor(), privateHint());
-        if (built === 'waiting' || built === 'rekeying') {
+        if (typeof built === 'string') {
           // 'rekeying': a key epoch is being established and becomes usable once
           // FINAL (~2 min after a rotation) — the banner below shows the state.
-          setSendError(t(built === 'rekeying' ? 'channel_rekeying' : 'channel_waiting_for_key'));
+          setSendError(t(channelKeyWaitMessage(built)));
           setTimeout(() => setSendError(null), 6000);
           setSending(false);
           return; // keep the text so the user can retry once the key arrives
@@ -1963,13 +1964,24 @@ export const ChatView: Component<ChatViewProps> = (props) => {
       const built = await buildEncryptedChannelMsg(origin.channelId, canEstablishKey(), command, {
         replyTo: origin.msgId, mentions: [origin.author], viaButton: true,
       }, encFloor(), privateHint());
-      if (built === 'waiting' || built === 'rekeying') {
-        throw new Error(t(built === 'rekeying' ? 'channel_rekeying' : 'channel_waiting_for_key'));
-      }
+      if (typeof built === 'string') throw new Error(t(channelKeyWaitMessage(built)));
       await sendClient().sendMessageEnvelope(built);
       return;
     }
     await sendClient().pressButton(origin, command);
+  };
+
+  /** Everyone who has the channel key is gone: replace it, only after the user confirmed. */
+  const handleCreateNewKey = async () => {
+    const cid = props.channelId;
+    const me = walletAddress();
+    if (cid == null || !me || !channelRecordUsable()) return;
+    if (!window.confirm(t('channel_key_create_new_confirm'))) return;
+    const started = await createNewChannelKey(cid, privateHint(), me);
+    if (!started && props.channelId === cid) {
+      setSendError(t('channel_key_issue_node'));
+      setTimeout(() => setSendError(null), 6000);
+    }
   };
 
   const handleReply = (msg: any) => {
@@ -2436,6 +2448,11 @@ export const ChatView: Component<ChatViewProps> = (props) => {
           <div class="broadcast-banner" role="status" aria-live="polite">
             <span class="broadcast-banner-icon" aria-hidden="true">⚠️</span>
             <span class="broadcast-banner-text">{keyIssueText()}</span>
+            <Show when={channelKeyIssue(props.channelId!) === 'elsewhere' && canPostHere()}>
+              <button class="broadcast-banner-btn" onClick={() => void handleCreateNewKey()}>
+                {t('channel_key_create_new')}
+              </button>
+            </Show>
           </div>
         </Show>
         {/* Devices that can't take the channel key until they update (protocol §8.1.6). */}

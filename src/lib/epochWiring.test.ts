@@ -254,6 +254,72 @@ test('escalation is gated: an undeliverable final winner rotates once, the next 
   assert.ok(node.info(8).state === 'none', 'no epoch 8 opened');
 });
 
+/** Someone else's FINAL winner at `epoch` whose wrap never reaches member A. */
+function undeliverable(node: FakeNode, epoch: number): void {
+  node.publish(B, targets[1]!, new Uint8Array(32).fill(9), t - 1, epoch);
+  t += FINALITY + 1;
+}
+const quick = { options: { waitTimeoutMs: 5_000 } };
+
+test('keepKey: an undeliverable winner is kept (elsewhere), nothing published, the gate not spent', async () => {
+  const node = new FakeNode();
+  undeliverable(node, 5);
+  const m = member(A, DEV_A, node);
+  const before = node.publishes.length;
+  const r = await establishWithFollowUps(params(m, 5, { ...quick, keepKey: true }), true);
+  assert.deepEqual(r, { kind: 'issue', issue: 'elsewhere', reason: 'escalate', epoch: 5 });
+  assert.equal(node.publishes.length, before);
+  assert.equal(node.info(6).state, 'none');
+  assert.equal(readEstablishing(NET, CH), undefined, 'not resumed later');
+  assert.equal(m.session.gate.tryEscalate(CH), true, 'a confirmed move still has the slot');
+});
+
+test('keepKey + replaceEpoch: the confirmed epoch is replaced, a later one is not', async () => {
+  const node = new FakeNode();
+  undeliverable(node, 5);
+  const m = member(A, DEV_A, node);
+  const r = await establishWithFollowUps(params(m, 5, { ...quick, keepKey: true, replaceEpoch: 5 }), true);
+  assert.equal(r.kind, 'key');
+  if (r.kind === 'key') assert.equal(r.key.epoch, 6);
+  // Someone else wins the race for epoch 6: that key stays.
+  const node2 = new FakeNode();
+  undeliverable(node2, 5);
+  undeliverable(node2, 6);
+  const m2 = member(A, DEV_A, node2);
+  const before = node2.publishes.length;
+  const r2 = await establishWithFollowUps(params(m2, 5, { ...quick, keepKey: true, replaceEpoch: 5 }), true);
+  assert.deepEqual(r2, { kind: 'issue', issue: 'elsewhere', reason: 'escalate', epoch: 6 });
+  assert.equal(node2.publishes.length, before);
+});
+
+test('keepKey: a legacy epoch is still left', async () => {
+  const node = new FakeNode();
+  node.epochs.set(5, { legacy: true, wraps: new Map() });
+  const m = member(A, DEV_A, node);
+  const r = await establishWithFollowUps(params(m, 5, { keepKey: true }), true);
+  assert.equal(r.kind, 'key');
+  if (r.kind === 'key') assert.equal(r.key.epoch, 6);
+});
+
+test('EpochSession.idle waits for the running establishment and its queued follow-up', async () => {
+  const s = new EpochSession(now, sleep);
+  await s.idle(CH); // nothing runs
+  const done: number[] = [];
+  const releases: (() => void)[] = [];
+  const work = async (e: number) => { await new Promise<void>((r) => { releases.push(r); }); done.push(e); };
+  void s.run(CH, 1, work);
+  void s.run(CH, 2, work);
+  let idle = false;
+  const p = s.idle(CH).then(() => { idle = true; });
+  releases[0]!();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(idle, false, 'the follow-up runs');
+  releases[1]!();
+  await p;
+  assert.deepEqual(done, [1, 2]);
+  assert.equal(s.busy(CH), false);
+});
+
 test('item C: a channel that may not rotate never follows up into a rotation', async () => {
   const node = new FakeNode();
   node.epochs.set(5, { legacy: true, wraps: new Map() });

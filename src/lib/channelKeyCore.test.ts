@@ -18,7 +18,7 @@ import { PRIVATE_CHANNEL_ID_FLOOR } from './privateInvite.ts';
 import {
   ChannelKeys, KeyCheckState, checkEntryCore, sendDecision, coverAllowedFor, cacheEarlyKey, cacheEstablishedKey,
   decryptAndNote, rotationBase, decideSend, planLegacyMove, latestCandidate, classifyVaultExportError, EPOCH_HEADROOM,
-  planPrune, nextPrunePlan, applyPrune, earlyUseAlone,
+  planPrune, nextPrunePlan, applyPrune, earlyUseAlone, keepsLatestKey, waitReason,
   type CheckIO, type KeyCheck,
 } from './channelKeyCore.ts';
 import { runPublish, runRestore } from './keyVaultCore.ts';
@@ -595,4 +595,52 @@ test('M25: an export prepared for one generation cannot be committed after a swi
   // the switch reset wipes the keyring (channelCrypto `clearKeysOnSwitch`): the token is void then
   keys.clear();
   assert.throws(() => keys.ring.commitExport(p.commitToken, 2), ChannelKeyringError, 'nor after the switch reset with the CURRENT generation');
+});
+
+test('a channel that does not rotate keeps an arbitrated key, whatever this device holds', () => {
+  assert.equal(keepsLatestKey({ rotateAllowed: false, latestState: 'arbitrated' }), true);
+  for (const latestState of ['legacy', 'none', null] as const) {
+    assert.equal(keepsLatestKey({ rotateAllowed: false, latestState }), false, String(latestState));
+  }
+  assert.equal(keepsLatestKey({ rotateAllowed: true, latestState: 'arbitrated' }), false, 'private channels rotate');
+
+  // Legacy key held at 5, the channel moved on to an arbitrated 6 that did not reach us.
+  const keys = new ChannelKeys(() => {}, () => 1);
+  let gateAsked = 0;
+  const plan = (moveAllowed: boolean) => decideSend({
+    keys, scopeHex: SH, best: { epoch: 5, legacy: true }, check: 'legacy', effFloor: 0, nodeHighest: 6,
+    moveAllowed, busy: false, highestSeen: 0, gateOk: () => { gateAsked++; return true; },
+  });
+  assert.deepEqual(plan(false), { kind: 'wait' });
+  assert.equal(gateAsked, 0);
+  assert.deepEqual(plan(true), { kind: 'move', target: 7 }, 'what must not happen there');
+});
+
+test('waitReason: re-keying while this device works on it, elsewhere only for a kept key that is missing here', () => {
+  const i = { keepsKey: true, canEstablish: true, busy: false, legacy: false, check: null };
+  assert.equal(waitReason(i), 'elsewhere', 'no key at all');
+  assert.equal(waitReason({ ...i, check: 'unverified' }), 'elsewhere', 'only a backup copy');
+  assert.equal(waitReason({ ...i, check: 'legacy', legacy: true }), 'elsewhere', 'only an older legacy key');
+  assert.equal(waitReason({ ...i, busy: true }), 'rekeying');
+  assert.equal(waitReason({ ...i, check: 'unavailable' }), 'waiting', 'our own key, node cannot confirm it now');
+  assert.equal(waitReason({ ...i, keepsKey: false }), 'waiting');
+  assert.equal(waitReason({ ...i, canEstablish: false }), 'waiting');
+});
+
+test('useOlder: a newer epoch that is not final yet does not stop sending in a channel that does not rotate', () => {
+  const keys = new ChannelKeys(() => {}, () => 1);
+  const k5 = key(5);
+  assert.equal(keys.put(SH, 5, k5, { source: 'establish', verified: true, final: true, pair: pair(5, k5), generation: 1 }), 'stored');
+  const plan = (useOlder: boolean, check: KeyCheck = 'unconfirmed') => decideSend({
+    keys, scopeHex: SH, best: { epoch: 6, legacy: false }, check, effFloor: 0, nodeHighest: 6,
+    moveAllowed: false, busy: false, highestSeen: 0, useOlder, gateOk: () => true,
+  });
+  const p = plan(true);
+  assert.equal(p.kind, 'send');
+  if (p.kind === 'send') assert.equal(p.epoch, 5);
+  assert.equal(plan(true, 'mismatch').kind, 'send');
+  assert.equal(plan(false).kind, 'adopt', 'a channel that rotates waits for the new key');
+  // Nothing older to use, or the node refused it: adopt.
+  keys.checks.markLost(SH, 5, k5);
+  assert.deepEqual(plan(true), { kind: 'adopt', epoch: 6, drop: false });
 });

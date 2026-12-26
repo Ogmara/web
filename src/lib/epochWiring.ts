@@ -178,6 +178,13 @@ export class EpochSession {
     return this.inflight.has(channelId);
   }
 
+  /** Resolves once nothing runs for `channelId` any more, queued follow-ups included. */
+  async idle(channelId: number): Promise<void> {
+    for (let cur = this.inflight.get(channelId); cur; cur = this.inflight.get(channelId)) {
+      await cur.p.catch(() => undefined);
+    }
+  }
+
   get isCleared(): boolean {
     return this.cleared;
   }
@@ -340,6 +347,12 @@ export type ChannelKeyIssue =
   | 'binding'
   /** Members could not agree on a key yet (`unconfirmed_exhausted`, refused publish). */
   | 'agree'
+  /**
+   * The channel has a key this device did not get yet, and a channel that does
+   * not rotate keeps its key (web 0.92.0): another device or member hands it
+   * over, or the user confirms a new one (`createNewChannelKey`).
+   */
+  | 'elsewhere'
   /** The node's post-quantum activation value differs from this client's: nothing is wrapped (web 0.88.0). */
   | 'pq_mismatch'
   /** The node cannot store hybrid wraps while the gate is on: "node needs update" (web 0.88.0). */
@@ -365,7 +378,20 @@ export interface EstablishParams {
    */
   onEarlyKey?: (k: EpochKey) => void;
   targetCount?: number;
+  /**
+   * The channel does not rotate: never leave an ARBITRATED epoch (`escalate`:
+   * its wrap did not reach this device; `split`: nodes disagree on the winner;
+   * `node_lagging`). A legacy or too low epoch is still left.
+   */
+  keepKey?: boolean;
+  /** `keepKey`: the user confirmed replacing the key of THIS epoch (and older ones), never a later one. */
+  replaceEpoch?: number;
   options?: Partial<EstablishEpochKeyOptions>;
+}
+
+/** Whether the key of `p.epoch` must stay in place ({@link EstablishParams.keepKey}). */
+export function keepsKey(p: Pick<EstablishParams, 'epoch' | 'keepKey' | 'replaceEpoch'>): boolean {
+  return p.keepKey === true && !(p.replaceEpoch !== undefined && p.epoch <= p.replaceEpoch);
 }
 
 export interface EstablishSelf {
@@ -388,7 +414,7 @@ export type EstablishResult =
   | { kind: 'rotate'; nextEpoch: number; reason: string; gated: boolean }
   /** Nothing decided — call again later (the pending key / persisted epoch resume). */
   | { kind: 'pending'; reason: string }
-  | { kind: 'issue'; issue: ChannelKeyIssue; reason: string };
+  | { kind: 'issue'; issue: ChannelKeyIssue; reason: string; /** `elsewhere`: the epoch whose key is missing. */ epoch?: number };
 
 /**
  * How far past a node's highest known epoch it accepts a new one (mirrors the
@@ -477,7 +503,8 @@ export async function runEstablish(p: EstablishParams): Promise<EstablishResult>
       bucket: s.bucket,
       guard,
       isFatalError: (e) => e instanceof AccountChangedError,
-      escalationGate: s.gate,
+      // A move that is refused below must not spend the slot a confirmed one needs.
+      escalationGate: keepsKey(p) ? undefined : s.gate,
       epochKnownToExist: p.epochKnownToExist,
       highestEpochSeen: s.highestSeen(channelId),
       targetCount: p.targetCount,
@@ -520,14 +547,17 @@ function classify(p: EstablishParams, out: EstablishEpochKeyOutcome): EstablishR
       return { kind: 'issue', issue: 'binding', reason: 'needs_binding' };
     case 'escalate':
       done();
+      if (keepsKey(p)) return { kind: 'issue', issue: 'elsewhere', reason: 'escalate', epoch: out.epoch };
       return { kind: 'rotate', nextEpoch: out.epoch + 1, reason: 'escalate', gated: true };
     case 'split':
       done();
+      // We hold this node's key; another node has a different one.
+      if (keepsKey(p)) return { kind: 'issue', issue: 'agree', reason: 'split' };
       io.log('channel epoch: SPLIT across nodes, rotating', { channelId, epoch: out.epoch });
       return { kind: 'rotate', nextEpoch: out.epoch + 1, reason: 'split', gated: true };
     case 'node_lagging':
       done();
-      if (out.unrecoverableHere) return { kind: 'issue', issue: 'node', reason: 'node_lagging' };
+      if (out.unrecoverableHere || keepsKey(p)) return { kind: 'issue', issue: 'node', reason: 'node_lagging' };
       return { kind: 'rotate', nextEpoch: out.recoveryEpoch, reason: 'node_lagging', gated: true };
     case 'unconfirmed_exhausted':
       done();

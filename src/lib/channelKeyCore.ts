@@ -563,6 +563,30 @@ export function planLegacyMove(i: {
   return i.gateOk() ? target : null;
 }
 
+/**
+ * A channel that does not rotate keeps the key of its latest ARBITRATED epoch
+ * (web 0.92.0): it is never moved on because of what this device holds (an
+ * older legacy key, an unverified copy, nothing).
+ */
+export function keepsLatestKey(i: { rotateAllowed: boolean; latestState: KeyCommitmentInfo['state'] | null }): boolean {
+  return !i.rotateAllowed && i.latestState === 'arbitrated';
+}
+
+/**
+ * What a send reports when no held key is usable: `rekeying` while this device
+ * works on it, `elsewhere` when the channel keeps a key this device did not get
+ * (only for a client that may establish keys: the others always wait), else
+ * `waiting`. `check` is the check of the held key, null without one; a key of
+ * our own provenance the node could not confirm right now is not "missing".
+ */
+export function waitReason(i: {
+  keepsKey: boolean; canEstablish: boolean; busy: boolean; legacy: boolean; check: KeyCheck | null;
+}): 'rekeying' | 'elsewhere' | 'waiting' {
+  if (i.busy) return 'rekeying';
+  const missing = i.check === null || i.legacy || i.check === 'legacy' || i.check === 'unverified';
+  return i.keepsKey && i.canEstablish && missing ? 'elsewhere' : 'waiting';
+}
+
 /** What the send path does with its latest held key (see {@link decideSend}). */
 export type SendPlan =
   /** Encrypt under this key now (a COPY: the caller wipes it after use). */
@@ -598,16 +622,26 @@ export function decideSend(i: {
   moveAllowed: boolean;
   busy: boolean;
   highestSeen: number;
+  /**
+   * The channel does not rotate: an older trusted FINAL key stays in use until
+   * the latest one is final too. Any member may open epochs there, so waiting
+   * for each new one would let a single member stop everyone from sending.
+   */
+  useOlder?: boolean;
   gateOk: () => boolean;
 }): SendPlan {
   const decision = sendDecision(i.check);
-  if (decision === 'adopt') return { kind: 'adopt', epoch: i.best.epoch, drop: i.check === 'mismatch' };
+  const adopt: SendPlan | null = decision === 'adopt'
+    ? { kind: 'adopt', epoch: i.best.epoch, drop: i.check === 'mismatch' }
+    : null;
+  if (adopt && !i.useOlder) return adopt;
   const maxEpoch = i.nodeHighest + EPOCH_HEADROOM;
   const t = i.keys.ring.bestForSend(i.scopeHex, { finalOnly: true, maxEpoch });
   if (t && t.epoch >= i.effFloor && !i.keys.checks.isLost(i.scopeHex, t.epoch, t.key)) {
     return { kind: 'send', key: t.key, epoch: t.epoch };
   }
   t?.key.fill(0);
+  if (adopt) return adopt;
   if (decision === 'send' || !i.best.legacy || !i.moveAllowed || i.busy) return { kind: 'wait' };
   const target = planLegacyMove({
     legacy: true,

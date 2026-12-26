@@ -134,7 +134,27 @@ test('cover keeps its throttle on deferral and schedules one bounded retry when 
 test('ChatView: re-keying state + key issues shown; rekeying handled like waiting', () => {
   assert.match(chat, /channelRekeying\(props\.channelId\)/);
   assert.match(chat, /channelKeyIssue\(props\.channelId\)/);
-  assert.equal((chat.match(/built === 'waiting' \|\| built === 'rekeying'/g) ?? []).length, 2);
+  assert.equal((chat.match(/typeof built === 'string'/g) ?? []).length, 2);
+  assert.equal((chat.match(/t\(channelKeyWaitMessage\(built\)\)/g) ?? []).length, 2);
+});
+
+test('a channel that does not rotate keeps its key; only a confirmed request may replace it', () => {
+  assert.match(crypto, /keepKey: !rotates,\s+replaceEpoch: opts\.replaceEpoch,/);
+  // One place passes a confirmation on, for the epoch it was given for.
+  assert.equal((crypto.match(/replaceEpoch: (?!opts)/g) ?? []).length, 1);
+  assert.match(crypto, /const confirmed = elsewhereEpoch\.get\(channelId\);\s+if \(confirmed === undefined/);
+  const create = crypto.slice(crypto.indexOf('export async function createNewChannelKey'));
+  assert.ok(create.indexOf('await s.idle(channelId)') < create.indexOf('replaceEpoch: confirmed'), 'never joins a running one');
+  assert.match(create, /if \(ctx\.wallet !== wallet\) return true;/);
+  // An older (legacy) key held here never moves a channel on that keeps its key.
+  assert.match(crypto, /const moveAllowed = rotates \|\| \(canEstablish && hint === false && !!hi && !keeps\);/);
+  // Sending under an older key still fetches the winner of the newer epoch, at most once a minute.
+  assert.match(crypto, /if \(st === 'mismatch' && plan\.epoch < bestEpoch && !s\.busy\(channelId\)\s+&& Date\.now\(\) - \(lastWinnerAdopt\.get\(channelId\) \?\? 0\) >= WINNER_ADOPT_GAP_MS\)/);
+  // A key the node refused must not stop a confirmed new one.
+  assert.match(crypto, /if \(opts\.purpose !== 'adopt' && opts\.replaceEpoch === undefined && rotationBase\(/);
+  // The only caller asks first.
+  assert.equal((chat.match(/createNewChannelKey\(/g) ?? []).length, 1);
+  assert.match(chat, /if \(!window\.confirm\(t\('channel_key_create_new_confirm'\)\)\) return;\s+const started = await createNewChannelKey\(/);
 });
 
 test('ChatView: hint from privateHintFor, plaintext floor, send re-checks the account', () => {
@@ -232,7 +252,7 @@ test('send / cover policy goes through channelKeyCore (W2, M19) and establishmen
   assert.match(ens, /switch \(plan\.kind\)/);
   assert.doesNotMatch(ens, /case 'unconfirmed':|best\.epoch \+ 1|bestEpoch \+ 1/, 'no own send policy, never best.epoch + 1 (W1)');
   assert.match(ens, /if \(nodeHi === null\) return 'waiting';/, 'no send without a node bound');
-  assert.match(ens, /sendCandidate\(ctx, channelId, scope, scopeHex, guard, nodeHi \+ EPOCH_HEADROOM\)/);
+  assert.match(ens, /const bound = nodeHi \+ EPOCH_HEADROOM;\s+let best = await sendCandidate\(ctx, channelId, scope, scopeHex, guard, bound\);/);
   assert.match(ens, /if \(best\.provisional && earlyLive\.has\(ckey\(scopeHex, bestEpoch\)\)\) return/, 'early use only while its establishment runs');
   assert.doesNotMatch(crypto, /allowUnverified/, 'never the pre-arbitration fallback');
   assert.match(crypto, /else if \(coverAllowedFor\(st, entry\) && !channelKeys\.checks\.isLost\(scopeHex, epoch, entry\.key\)\) \{/);
@@ -262,7 +282,7 @@ test('peers: user known nodes only, no private hosts, no redirects', () => {
 });
 
 test('W1: needs_binding → single-flight, gated re-bind request; revoke only verified rows of our device', () => {
-  assert.match(crypto, /if \(r\.issue === 'binding'\) requestOwnRebind\(ctx\.wallet\)/);
+  assert.match(crypto, /if \(r\.issue === 'binding' \|\| r\.issue === 'elsewhere'\) requestOwnRebind\(ctx\.wallet\)/);
   const req = fnBody(deviceEnc, 'export function requestOwnRebind');
   assert.match(req, /rebindFlight\(walletAddress, \(\) => ensureDeviceEncBinding\(walletAddress, \{ fromRebindRequest: true \}\)/);
   const ens = fnBody(deviceEnc, 'export async function ensureDeviceEncBinding');

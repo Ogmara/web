@@ -5,6 +5,26 @@ All notable changes to the Ogmara web application will be documented in this fil
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.92.0] - 2026-12-26
+
+### Fixed
+
+- **A valid channel key could be replaced.** When two devices created the first key of a public
+  channel at the same time, the one that did not receive the other's key went on to create a second
+  one, and all members had to wait for that. The same happened when a device held only the channel's
+  old key from before keys were agreed through the node. Public channels now keep their key, as on
+  desktop and mobile.
+- **A single member could keep others from writing in a public channel** by starting new keys again
+  and again. The app now goes on with the current key until a new one is final.
+- **"Waiting for the channel key" did not say what to do.** In a public channel the app now says that
+  this device has not received the key yet, and that your other device or a member who has it can
+  pass it on.
+
+### Added
+
+- **"Create a new key"** for the case that nobody who has the key of a public channel comes back.
+  It asks first, because all members then need the new key.
+
 ## [0.91.3] - 2026-12-26
 
 ### Fixed
