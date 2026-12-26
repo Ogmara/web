@@ -30,6 +30,8 @@ initTheme();
 
 // Apply compact layout class if saved
 import { getSetting } from './lib/settings';
+import { isMobileViewport, showMobileDetail } from './lib/mobile-nav';
+import { startsOnPage } from './lib/smallScreenStart';
 if (getSetting('compactLayout')) {
   document.documentElement.classList.add('compact');
 }
@@ -40,6 +42,8 @@ if (!initialHash || initialHash === '#' || initialHash === '#/') {
   const defaultView = getSetting('defaultLandingView');
   window.location.hash = defaultView === 'chat' ? '/chat' : '/news';
 }
+// A small screen shows the sidebar OR the page: open what the address names.
+if (isMobileViewport() && startsOnPage(window.location.hash)) showMobileDetail();
 
 // Detect wallet integrations
 detectKleverExtension();

@@ -188,7 +188,8 @@ export const NewsView: Component = () => {
   };
 
   const persistPosition = () => {
-    if (feed.items.length === 0) return;
+    // Hidden behind the menu of a small screen: nothing can be measured, keep the saved one.
+    if (feed.items.length === 0 || scrollEl?.clientHeight === 0) return;
     const id = topmostVisibleId();
     if (id) setSetting(lastReadKey(), id);
     setSetting('newsLastViewedAt', Date.now());

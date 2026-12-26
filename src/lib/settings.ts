@@ -135,7 +135,7 @@ const defaults: Settings = {
   encKeyBound: '',
   deviceId: '',
   pushGatewayUrl: '',
-  defaultLandingView: 'chat',
+  defaultLandingView: 'news',
   defaultFeed: 'global',
   newsLastReadGlobal: '',
   newsLastReadFollowing: '',

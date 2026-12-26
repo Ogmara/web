@@ -20,6 +20,7 @@
  *   #/wallet/k5-callback    — K5 wallet callback
  */
 
+import { isMobileViewport, showMobileList } from './mobile-nav';
 import { createSignal } from 'solid-js';
 import { getSetting } from './settings';
 import { registerWalletSwitchReset } from './walletScope';
@@ -210,8 +211,10 @@ export function redirectNow(path: string): void {
 
 /** Navigate to a new route. */
 export function navigate(path: string): void {
-  navCount++;
+  const before = window.location.hash;
   window.location.hash = path.startsWith('/') ? path : `/${path}`;
+  // The same address again adds no history entry, so there is nothing to go back to.
+  if (window.location.hash !== before) navCount++;
 }
 
 /**
@@ -223,8 +226,12 @@ export function goBack(fallback: string = '/chat'): void {
   if (navCount > 0) {
     navCount--;
     window.history.back();
+  } else if (fallback === '/chat' && isMobileViewport()) {
+    // On a small screen the chat's start is the sidebar; `/chat` itself is an empty page there.
+    showMobileList();
   } else {
-    navigate(fallback);
+    // Replaces this step: a new one would make the next "back" return here, in a circle.
+    redirectNow(fallback);
   }
 }
 

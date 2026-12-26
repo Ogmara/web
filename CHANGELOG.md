@@ -5,6 +5,22 @@ All notable changes to the Ogmara web application will be documented in this fil
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.91.0] - 2026-12-26
+
+### Changed
+
+- **The app starts with the news.** Before, it started with the chat. On a small screen the
+  news are shown right away, and the menu is one tap away. A start page chosen in the
+  settings stays as it is.
+
+### Fixed
+
+- **A link opened in a phone browser showed the menu instead of the linked page**, for example
+  a shared post, a channel or an invitation. The same happened after reloading the page.
+- After opening a shared post, "back" went from the news to the post again, in a circle.
+- After choosing the current page again in the menu, "back" could leave the app.
+- The remembered place in the news could jump to the newest post while the menu was open.
+
 ## [0.90.4] - 2026-12-26
 
 ### Fixed
