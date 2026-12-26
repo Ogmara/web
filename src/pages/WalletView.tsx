@@ -452,7 +452,7 @@ export const WalletView: Component = () => {
           font-size: var(--font-size-sm);
         }
         .check-icon { font-size: var(--font-size-lg); }
-        .wallet-error {
+        .wallet-error { white-space: pre-line; overflow-wrap: anywhere;
           padding: var(--spacing-sm) var(--spacing-md);
           background: var(--color-error);
           color: white;

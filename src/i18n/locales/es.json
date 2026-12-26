@@ -561,5 +561,7 @@
   "recovery_restore_explain": "Introduce tu código de recuperación para abrir la copia de claves.",
   "recovery_restore": "Usar código de recuperación",
   "recovery_restored": "Copia de claves abierta con tu código de recuperación.",
-  "recovery_check_code": "Revisa el código: parece mal escrito."
+  "recovery_check_code": "Revisa el código: parece mal escrito.",
+  "tx_unknown": "Se perdió la respuesta de la red. Es posible que tu transacción se haya realizado. Compruébala en el explorador antes de volver a enviar.",
+  "tx_earlier_done": "Tu transacción anterior sí se realizó. Ahora no se ha enviado nada."
 }

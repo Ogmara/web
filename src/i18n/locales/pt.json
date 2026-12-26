@@ -561,5 +561,7 @@
   "recovery_restore_explain": "Digite seu código de recuperação para abrir o backup de chaves.",
   "recovery_restore": "Usar código de recuperação",
   "recovery_restored": "Backup de chaves aberto com seu código de recuperação.",
-  "recovery_check_code": "Confira o código — parece digitado errado."
+  "recovery_check_code": "Confira o código — parece digitado errado.",
+  "tx_unknown": "A resposta da rede foi perdida. A sua transação pode ter sido concluída. Verifique-a no explorador antes de enviar novamente.",
+  "tx_earlier_done": "A sua transação anterior foi concluída. Nada foi enviado agora."
 }

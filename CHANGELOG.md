@@ -5,6 +5,18 @@ All notable changes to the Ogmara web application will be documented in this fil
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.90.4] - 2026-12-26
+
+### Fixed
+
+- **A payment could be made twice after a lost answer.** When the connection broke off right
+  after sending, the app said "failed" although the transaction may have gone through. It now
+  looks the transaction up first, and a new try cannot be executed in addition to it, also
+  after a restart (built-in wallet; the extension sends on its own). The message names the transaction with its explorer page.
+- **A tip note with an emoji or letters such as Cyrillic or Japanese made the tip fail**
+  before anything was sent. Such notes now go through.
+- A tip could be 0.000001 KLV less than typed because of rounding.
+
 ## [0.90.3] - 2026-12-26
 
 ### Fixed

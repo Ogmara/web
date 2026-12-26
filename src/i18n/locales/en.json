@@ -561,5 +561,7 @@
   "recovery_restore_explain": "Enter your recovery code to open the key backup.",
   "recovery_restore": "Use recovery code",
   "recovery_restored": "Key backup opened with your recovery code.",
-  "recovery_check_code": "Check the code — it looks mistyped."
+  "recovery_check_code": "Check the code — it looks mistyped.",
+  "tx_unknown": "The answer from the network got lost. Your transaction may have gone through. Check it in the explorer before you send again.",
+  "tx_earlier_done": "Your previous transaction did go through. Nothing was sent now."
 }

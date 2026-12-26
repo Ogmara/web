@@ -9,6 +9,10 @@
  * device delegation, governance voting.
  */
 
+import { encodeTransferNote } from './transferNote';
+import { ex } from './klever-explorer-links';
+import { createTxGuard, type ChainTx } from './txGuard';
+import { t } from '../i18n/init';
 import { createSignal } from 'solid-js';
 import { publicKeyArg } from './contractKeyArg';
 import { activeKeySpelling, isUnrevokedDelegation, waitForTransaction } from './contractTx';
@@ -278,8 +282,9 @@ interface ScInvokeParams {
 
 function fetchWithTimeout(url: string, init?: RequestInit): Promise<Response> {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 15_000);
-  return fetch(url, { ...init, signal: controller.signal }).finally(() => clearTimeout(timer));
+  // Not cleared: it bounds reading the body too. Aborting a finished request does nothing.
+  setTimeout(() => controller.abort(), 15_000);
+  return fetch(url, { ...init, signal: controller.signal });
 }
 
 /** Minimum 2 seconds between TX submissions. */
@@ -291,6 +296,9 @@ function checkTxRateLimit(): void {
   }
   lastTxTime = now;
 }
+
+/** One transaction at a time: a second one would get the same nonce. */
+let txInFlight = false;
 
 function hexToBytes(hex: string): Uint8Array {
   if (hex.length % 2 !== 0) throw new Error('Invalid hex string');
@@ -354,6 +362,27 @@ function recordUsedNonce(address: string, nonce: number): void {
   nonceCache[address] = { nonce, ts: Date.now() };
 }
 
+/** Looks a transaction up by hash; null only when the chain index says it does not have it. */
+async function lookupTx(txHash: string): Promise<ChainTx | null> {
+  const resp = await fetchWithTimeout(`${kleverProvider.api}/v1.0/transaction/${txHash}`);
+  if (resp.status === 404) return null;
+  const tx = resp.ok ? (await resp.json())?.data?.transaction : null;
+  if (!tx) throw new Error(`transaction lookup failed (HTTP ${resp.status})`);
+  return tx;
+}
+
+/** The message with the transaction's explorer page, so it can be checked. */
+function withTxLink(text: string, txHash: string): string {
+  return `${text}\n${ex.tx(txHash)}${currentNetwork === 'testnet' ? '&network=testnet' : ''}`;
+}
+
+const txGuard = createTxGuard({
+  lookup: lookupTx,
+  unknownText: (hash) => withTxLink(t('tx_unknown'), hash),
+  earlierText: (hash) => withTxLink(t('tx_earlier_done'), hash),
+  store: localStorage,
+});
+
 function requireVaultSigner() {
   const signer = vaultGetSigner();
   if (!signer) throw new Error('Wallet not available — unlock your vault first');
@@ -372,7 +401,20 @@ async function buildSignBroadcastViaVault(
   contracts: Array<{ type: number; payload: Record<string, unknown> }>,
   data?: string[],
 ): Promise<string> {
+  if (txInFlight) throw new Error('A transaction is already in progress');
   checkTxRateLimit();
+  txInFlight = true;
+  try {
+    return await broadcastViaVault(contracts, data);
+  } finally {
+    txInFlight = false;
+  }
+}
+
+async function broadcastViaVault(
+  contracts: Array<{ type: number; payload: Record<string, unknown> }>,
+  data?: string[],
+): Promise<string> {
   const signer = requireVaultSigner();
   const nodeBase = kleverProvider.node;
 
@@ -381,7 +423,8 @@ async function buildSignBroadcastViaVault(
     contractType: c.type,
   }));
   const senderAddr = signer.walletAddress || signer.address;
-  const usedNonce = await getAccountNonce(senderAddr);
+  const guardKey = `${kleverProvider.api}|${senderAddr}`;
+  const usedNonce = await txGuard.nonceFor(guardKey, () => getAccountNonce(senderAddr));
   const sendBody: Record<string, unknown> = {
     type: contracts[0].type,
     sender: senderAddr,
@@ -430,22 +473,23 @@ async function buildSignBroadcastViaVault(
   const sigBase64 = btoa(String.fromCharCode(...sigBytes));
 
   rawTx.Signature = [sigBase64];
-  const broadcastResp = await fetchWithTimeout(`${nodeBase}/transaction/broadcast`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ tx: rawTx }),
-  });
-  const broadcastText = await broadcastResp.text().catch(() => '');
-  let broadcastData: any;
-  try { broadcastData = JSON.parse(broadcastText); } catch { broadcastData = {}; }
+  // The answer can get lost although the transaction was accepted: see txGuard.ts.
+  const broadcastHash = await txGuard.broadcast(
+    guardKey,
+    usedNonce,
+    txHash,
+    async () => {
+      const resp = await fetchWithTimeout(`${nodeBase}/transaction/broadcast`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ tx: rawTx }),
+      });
+      return { ok: resp.ok, status: resp.status, text: await resp.text() };
+    },
+    (text, status) => new Error(parseKleverError(text, status)),
+  );
 
-  if (!broadcastResp.ok || broadcastData?.error) {
-    throw new Error(parseKleverError(broadcastText, broadcastResp.status));
-  }
-  const broadcastHash = broadcastData?.data?.txsHashes?.[0]
-    || broadcastData?.data?.txHash
-    || txHash;
-
+  // Track the nonce we used so consecutive TXs don't collide
   recordUsedNonce(senderAddr, usedNonce);
   return broadcastHash;
 }
@@ -711,8 +755,8 @@ export async function sendTip(
   note: string,
   amountKlv: number,
 ): Promise<string> {
-  const amountAtomic = Math.floor(amountKlv * 1_000_000); // KLV has 6 decimal places
-  const txData = note ? [btoa(note.slice(0, 128))] : undefined;
+  const amountAtomic = Math.round(amountKlv * 1_000_000); // KLV has 6 decimal places
+  const txData = note ? [encodeTransferNote(note)] : undefined;
 
   if (builtinWalletActive) {
     return buildSignBroadcastViaVault(

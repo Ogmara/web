@@ -557,5 +557,7 @@
   "recovery_restore_explain": "输入恢复码以打开密钥备份。",
   "recovery_restore": "使用恢复码",
   "recovery_restored": "已用恢复码打开密钥备份。",
-  "recovery_check_code": "请检查恢复码——似乎有输入错误。"
+  "recovery_check_code": "请检查恢复码——似乎有输入错误。",
+  "tx_unknown": "网络的响应丢失。您的交易可能已经完成。再次发送之前，请先在区块浏览器中查看。",
+  "tx_earlier_done": "您之前的交易其实已经完成。这次没有发送任何内容。"
 }

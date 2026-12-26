@@ -561,5 +561,7 @@
   "recovery_restore_explain": "Gib deinen Wiederherstellungscode ein, um das Schlüssel-Backup zu öffnen.",
   "recovery_restore": "Wiederherstellungscode verwenden",
   "recovery_restored": "Schlüssel-Backup mit deinem Wiederherstellungscode geöffnet.",
-  "recovery_check_code": "Prüfe den Code — er scheint vertippt zu sein."
+  "recovery_check_code": "Prüfe den Code — er scheint vertippt zu sein.",
+  "tx_unknown": "Die Antwort des Netzwerks ging verloren. Deine Transaktion wurde möglicherweise ausgeführt. Prüfe sie im Explorer, bevor du erneut sendest.",
+  "tx_earlier_done": "Deine vorherige Transaktion wurde doch ausgeführt. Jetzt wurde nichts gesendet."
 }

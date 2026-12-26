@@ -269,6 +269,7 @@ export const ChannelCreateView: Component = () => {
         .create-select { cursor: pointer; }
         .create-hint { font-size: var(--font-size-xs); color: var(--color-text-secondary); }
         .create-error {
+          white-space: pre-line; overflow-wrap: anywhere;
           padding: var(--spacing-sm);
           background: rgba(255,0,0,0.1);
           border-radius: var(--radius-sm);
