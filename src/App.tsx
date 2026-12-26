@@ -32,7 +32,7 @@ import { activeNodeUrl } from './lib/api';
 import { DeviceMappingBanner } from './components/DeviceMappingBanner';
 import { KeyVaultBanner } from './components/KeyVaultBanner';
 import { ImageLightbox } from './components/ImageLightbox';
-import { route, goBack, redirectNow } from './lib/router';
+import { route, goBack, forgetWayBack, redirectNow } from './lib/router';
 import { walletAddress } from './lib/auth';
 import { routeAfterAccountChange } from './lib/accountRoutes';
 
@@ -44,7 +44,9 @@ export const App: Component = () => {
   // ahead of the views' own wallet-keyed effects, and the redirect applies the
   // new route synchronously.
   let lastSeenWallet: string | null = null;
-  createEffect(on(walletAddress, (w) => {
+  createEffect(on(walletAddress, (w, before) => {
+    // Signed out or switched: the back arrow must not lead into that account's channels.
+    if (before && w !== before) forgetWayBack();
     const target = routeAfterAccountChange(route(), lastSeenWallet, w);
     if (w) lastSeenWallet = w;
     if (target) redirectNow(target);

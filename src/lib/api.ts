@@ -8,6 +8,7 @@ import {
   chooseNode, FIRST_PING_TIMEOUT_MS, type MeasuredNode, pingAgain, QUICK_LIMIT_MS, quickPick, rememberNodes,
   SEARCH_LIMIT_MS, SLOW_NODE_MS, SOURCE_LIMIT_MS, startCandidates, withLimit,
 } from './nodeLatency';
+import { storeDepth } from './historyDepth';
 import { getSetting, setSetting } from './settings';
 import { getActiveSigner } from './signerRef';
 import { allowNetworkAdoption, clientNetwork, expectedNetwork, networkPinned, savedNetwork } from './clientNetwork';
@@ -200,6 +201,8 @@ export function switchNode(nodeUrl: string): void {
   // localStorage writes, so the new node URL persists before
   // reload kicks in.
   if (typeof window !== 'undefined') {
+    // The node may be on another network, where a channel number means another channel.
+    storeDepth(window.history, 0);
     window.location.reload();
   }
 }

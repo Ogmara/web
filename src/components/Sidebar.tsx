@@ -56,7 +56,7 @@ function setCachedDmConvs(convs: any[]): void {
   try { localStorage.setItem(dmCacheKey(), JSON.stringify(convs)); } catch { /* quota/private mode — ignore */ }
 }
 import { authStatus, walletAddress } from '../lib/auth';
-import { navigate, route } from '../lib/router';
+import { navigate, route, redirectNow } from '../lib/router';
 import { getSetting, setSetting } from '../lib/settings';
 import { resolveProfile, type CachedProfile } from '../lib/profile';
 import { ownAvatar } from '../lib/ownAvatar';
@@ -283,7 +283,8 @@ export const Sidebar: Component<{ onNavigate?: () => void }> = (props) => {
   const handleLogout = async () => {
     setBurgerOpen(false);
     await disconnectWallet();
-    navigate('/news');
+    // Replaces the open page: the next account must not get back to this one's channel.
+    redirectNow('/news');
   };
 
   // Shared across both the Modern tabbed sidebar and the Classic/

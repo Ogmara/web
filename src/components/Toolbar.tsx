@@ -7,7 +7,7 @@
 
 import { Component, createEffect, createSignal, Show } from 'solid-js';
 import { t } from '../i18n/init';
-import { navigate, route } from '../lib/router';
+import { openPage, route } from '../lib/router';
 import { authStatus, walletAddress } from '../lib/auth';
 import { avatarUrl } from '../lib/ownAvatar';
 import { getSetting } from '../lib/settings';
@@ -51,7 +51,7 @@ export const Toolbar: Component<ToolbarProps> = (props) => {
         >
           ☰
         </button>
-        <span class="toolbar-brand" onClick={() => navigate('/news')}>
+        <span class="toolbar-brand" onClick={() => openPage('/news')}>
           {t('app_name')}
         </span>
       </div>
@@ -60,20 +60,20 @@ export const Toolbar: Component<ToolbarProps> = (props) => {
           class={`toolbar-nav ${isActive('chat') ? 'active' : ''}`}
           onClick={() => {
             const last = getSetting('lastChannel');
-            navigate(last ? `/chat/${last}` : '/chat');
+            openPage(last ? `/chat/${last}` : '/chat');
           }}
         >
           {t('nav_chat')}
         </button>
         <button
           class={`toolbar-nav ${isActive('news') ? 'active' : ''}`}
-          onClick={() => navigate('/news')}
+          onClick={() => openPage('/news')}
         >
           {t('nav_news')}
         </button>
         <button
           class={`toolbar-nav ${isActive('dm') ? 'active' : ''}`}
-          onClick={() => navigate('/dm')}
+          onClick={() => openPage('/dm')}
         >
           {t('nav_dms')}
         </button>
@@ -82,14 +82,14 @@ export const Toolbar: Component<ToolbarProps> = (props) => {
         <Show
           when={authStatus() === 'ready' && walletAddress()}
           fallback={
-            <button class="toolbar-connect" onClick={() => navigate('/wallet')}>
+            <button class="toolbar-connect" onClick={() => openPage('/wallet')}>
               {t('wallet_connect')}
             </button>
           }
         >
           <button
             class="toolbar-profile"
-            onClick={() => navigate(`/user/${walletAddress()}`)}
+            onClick={() => openPage(`/user/${walletAddress()}`)}
           >
             <Show when={profile().avatar_cid}>
               <img

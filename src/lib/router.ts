@@ -21,6 +21,7 @@
  */
 
 import { isMobileViewport, showMobileDetail, showMobileList } from './mobile-nav';
+import { createHistoryDepth } from './historyDepth';
 import { createOwnChanges, startsOnPage } from './smallScreenStart';
 import { createSignal } from 'solid-js';
 import { getSetting } from './settings';
@@ -157,9 +158,16 @@ const [route, setRoute] = createSignal<Route>(parseHash(window.location.hash));
 
 const ownChanges = createOwnChanges();
 
+// Lets goBack() tell "came from elsewhere in the app" from a fresh deep link,
+// where going back would leave the app.
+const depth = createHistoryDepth(window.history);
+// Also fires when two entries have the same address, unlike `hashchange`.
+window.addEventListener('popstate', () => depth.sync());
+
 // Listen for hash changes. An identical route is not re-published (see
 // `redirectNow`, which applies its route synchronously before this fires).
 window.addEventListener('hashchange', (e) => {
+  depth.sync();
   const next = parseHash(window.location.hash);
   if (!sameRoute(route(), next)) setRoute(next);
   // A link pasted into the open tab: show its page, not the menu lying over it.
@@ -192,11 +200,6 @@ registerWalletSwitchReset(() => {
 
 export { route };
 
-// Counts in-app navigations since this page load, so goBack() can tell a real
-// "came from elsewhere in the app" case apart from a fresh deep link (where
-// window.history has entries, but none of them are ours to return to).
-let navCount = 0;
-
 /**
  * Replace the current route IMMEDIATELY (no history entry, no wait for the
  * async `hashchange`). Used when the current route must not stay mounted for
@@ -221,9 +224,17 @@ export function navigate(path: string): void {
   window.location.hash = path.startsWith('/') ? path : `/${path}`;
   // The same address again adds no history entry, so there is nothing to go back to.
   if (window.location.hash !== before) {
-    navCount++;
+    depth.sync();
     ownChanges.add(window.location.hash);
   }
+}
+
+/** Navigate from outside the menu: on a small screen also show the page instead of the menu. */
+export function openPage(path: string): void {
+  navigate(path);
+  if (!isMobileViewport()) return;
+  if (path === '/chat') showMobileList(); // no channel yet: they are listed in the menu
+  else showMobileDetail();
 }
 
 /**
@@ -232,8 +243,7 @@ export function navigate(path: string): void {
  * (e.g. the view was opened via a deep link / page reload).
  */
 export function goBack(fallback: string = '/chat'): void {
-  if (navCount > 0) {
-    navCount--;
+  if (depth.takeStepBack()) {
     window.history.back();
   } else if (fallback === '/chat' && isMobileViewport()) {
     // On a small screen the chat's start is the sidebar; `/chat` itself is an empty page there.
@@ -242,6 +252,11 @@ export function goBack(fallback: string = '/chat'): void {
     // Replaces this step: a new one would make the next "back" return here, in a circle.
     redirectNow(fallback);
   }
+}
+
+/** The pages so far belong to another account: `goBack` must not return to them. */
+export function forgetWayBack(): void {
+  depth.reset();
 }
 
 /** Get a route parameter. */

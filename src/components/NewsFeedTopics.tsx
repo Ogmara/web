@@ -121,7 +121,7 @@ export const NewsFeedTopics: Component<{ onNavigate?: () => void }> = (props) =>
 
       <hr style="border:none; border-top:1px solid var(--color-border); margin:8px 12px" />
 
-      <HotTopics />
+      <HotTopics onNavigate={props.onNavigate} />
     </div>
   );
 };

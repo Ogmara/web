@@ -5,6 +5,16 @@ All notable changes to the Ogmara web application will be documented in this fil
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.91.2] - 2026-12-26
+
+### Fixed
+
+- **A trending topic tapped in the menu of a phone browser seemed to do nothing.** Its page opened
+  behind the menu. The same went for the top bar of the classic design and for the buttons in the
+  notices about device links and the key backup.
+- **The back arrow could leave the app** after the browser's own back button had been used. It now
+  also finds its way after the page was reloaded, and stops where the account or the node was changed.
+
 ## [0.91.1] - 2026-12-26
 
 ### Fixed

@@ -24,7 +24,7 @@ const fmtCount = (n: number): string => {
   }
 };
 
-export const HotTopics: Component<{ limit?: number }> = (props) => {
+export const HotTopics: Component<{ limit?: number; onNavigate?: () => void }> = (props) => {
   const [tick, setTick] = createSignal(0);
   const [data] = createResource(tick, async () => {
     try {
@@ -45,7 +45,10 @@ export const HotTopics: Component<{ limit?: number }> = (props) => {
     });
   });
 
-  const open = (hashtag: string) => navigate(`/news?tag=${encodeURIComponent(hashtag)}`);
+  const open = (hashtag: string) => {
+    navigate(`/news?tag=${encodeURIComponent(hashtag)}`);
+    props.onNavigate?.();
+  };
 
   const rowStyle =
     'display:flex; align-items:baseline; gap:8px; width:100%; text-align:left; cursor:pointer; padding:6px 12px; background:transparent; font-size:var(--font-size-sm); color:var(--color-text-primary)';

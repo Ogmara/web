@@ -18,7 +18,7 @@ import {
   relinkDevice,
   DEVICE_LINK_SIG_REQUIRED,
 } from '../lib/auth';
-import { navigate } from '../lib/router';
+import { openPage } from '../lib/router';
 
 export const DeviceMappingBanner: Component = () => {
   const [retrying, setRetrying] = createSignal(false);
@@ -75,7 +75,7 @@ export const DeviceMappingBanner: Component = () => {
           <button class="device-banner-btn" onClick={handleRelink} disabled={retrying()}>
             {retrying() ? t('device_link_retrying') : t('device_link_action')}
           </button>
-          <button class="device-banner-btn-secondary" onClick={() => navigate('/wallet')}>
+          <button class="device-banner-btn-secondary" onClick={() => openPage('/wallet')}>
             {t('device_link_open_wallet')}
           </button>
           <button

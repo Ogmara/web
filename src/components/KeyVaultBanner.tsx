@@ -28,7 +28,7 @@ import {
   replaceKeyVaultV2, restoreKeyVaultWithRecoveryCode, dismissKeyVaultCodeNotice,
   keyVaultRecoveryNudge, dismissKeyVaultRecoveryNudge,
 } from '../lib/keyVault';
-import { navigate } from '../lib/router';
+import { openPage } from '../lib/router';
 import { parseRecoveryCode } from '@ogmara/sdk';
 import { replaceResultMessageKey } from '../lib/keyVaultCore';
 
@@ -258,7 +258,7 @@ export const KeyVaultBanner: Component = () => {
             <button
               type="button"
               class="keyvault-banner-btn"
-              onClick={() => { dismissKeyVaultRecoveryNudge(); navigate('/settings'); }}
+              onClick={() => { dismissKeyVaultRecoveryNudge(); openPage('/settings'); }}
             >
               {t('recovery_create')}
             </button>
