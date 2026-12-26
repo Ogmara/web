@@ -1080,7 +1080,9 @@ export const Sidebar: Component<{ onNavigate?: () => void }> = (props) => {
     setDmUnreadTotal(0);
     setNotifUnread(0);
     if (authStatus() === 'ready' && wallet) {
-      pollData();
+      // untrack: the poll reads other signals (settings, the channel list) before
+      // its first request; tracked, each of them ran it again, six times per start.
+      void untrack(pollData);
       pollTimer = setInterval(pollData, 12000);
     }
   });

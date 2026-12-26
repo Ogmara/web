@@ -5,6 +5,20 @@ All notable changes to the Ogmara web application will be documented in this fil
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.90.3] - 2026-12-26
+
+### Fixed
+
+- The poll of the unread counts was started six times at every start.
+- A node that is busy (429) is asked again after a short wait. Before, views showed "API error
+  (429)" and the node counted as unreachable (sdk-js 0.76.0).
+
+### Security
+
+- **After an account switch, a request of the new account could get the answer meant for the
+  previous one.** Equal requests running at the same moment share one answer, and they were
+  matched by address (URL) alone. They are now matched by account too.
+
 ## [0.90.2] - 2026-12-25
 
 ### Changed

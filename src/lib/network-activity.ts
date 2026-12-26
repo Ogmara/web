@@ -71,15 +71,20 @@ export function installNetworkActivityTracker(): void {
     // Only dedup idempotent, body-less GETs to the node API — never mutations.
     const dedupable = isTracked && method === 'GET' && !init?.body;
 
+    // One entry per URL AND signing address: a request of the account left just now can
+    // still be running (sdk-js repeats it for some seconds while the node is busy), and
+    // the next account must never get its answer.
+    const key = `${new Headers(init?.headers).get('x-ogmara-address') ?? ''} ${url}`;
+
     if (dedupable) {
-      const existing = inflightGets.get(url);
+      const existing = inflightGets.get(key);
       if (existing) {
         // Join the in-flight request; clone so this caller can read the body.
         // Note (audit 2026-06-11): authed GETs are deduped too. The joiner's
         // own fresh nonce is simply DISCARDED (its request never goes upstream)
         // — not burned — so it stays usable; only the originator's nonce hits
-        // the node. All requests on a page are signed by the same identity and
-        // the key is the exact URL, so there's no cross-identity leak. The only
+        // the node. The key names the signing address, so there's no cross-identity
+        // leak. The only
         // trade-off: a transient error (e.g. a one-off 401) is shared across the
         // joiners of THAT single flight, and joiners forgo their own AbortSignal
         // — both bounded (the entry clears in `.finally`, next call re-fetches).
@@ -94,9 +99,9 @@ export function installNetworkActivityTracker(): void {
 
     const run = originalFetch(input, init);
     if (dedupable) {
-      inflightGets.set(url, run);
+      inflightGets.set(key, run);
       run.finally(() => {
-        if (inflightGets.get(url) === run) inflightGets.delete(url);
+        if (inflightGets.get(key) === run) inflightGets.delete(key);
       }).catch(() => {});
     }
 
