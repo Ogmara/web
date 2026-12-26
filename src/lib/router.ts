@@ -20,7 +20,8 @@
  *   #/wallet/k5-callback    — K5 wallet callback
  */
 
-import { isMobileViewport, showMobileList } from './mobile-nav';
+import { isMobileViewport, showMobileDetail, showMobileList } from './mobile-nav';
+import { createOwnChanges, startsOnPage } from './smallScreenStart';
 import { createSignal } from 'solid-js';
 import { getSetting } from './settings';
 import { registerWalletSwitchReset } from './walletScope';
@@ -154,11 +155,16 @@ function parseHashRoute(hash: string): Omit<Route, 'permalink'> {
 
 const [route, setRoute] = createSignal<Route>(parseHash(window.location.hash));
 
+const ownChanges = createOwnChanges();
+
 // Listen for hash changes. An identical route is not re-published (see
 // `redirectNow`, which applies its route synchronously before this fires).
-window.addEventListener('hashchange', () => {
+window.addEventListener('hashchange', (e) => {
   const next = parseHash(window.location.hash);
   if (!sameRoute(route(), next)) setRoute(next);
+  // A link pasted into the open tab: show its page, not the menu lying over it.
+  const own = ownChanges.take(new URL(e.newURL).hash);
+  if (!own && isMobileViewport() && startsOnPage(window.location.hash)) showMobileDetail();
 });
 
 /** Structural equality for two parsed routes (view + params + query). */
@@ -214,7 +220,10 @@ export function navigate(path: string): void {
   const before = window.location.hash;
   window.location.hash = path.startsWith('/') ? path : `/${path}`;
   // The same address again adds no history entry, so there is nothing to go back to.
-  if (window.location.hash !== before) navCount++;
+  if (window.location.hash !== before) {
+    navCount++;
+    ownChanges.add(window.location.hash);
+  }
 }
 
 /**

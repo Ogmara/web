@@ -15,3 +15,24 @@ export function startsOnPage(hash: string): boolean {
   if (first === 'channel') return second === 'create';
   return PAGES.has(first);
 }
+
+/**
+ * Tells the app's own address changes from those that come from outside: a
+ * link pasted into the open tab, or the browser's back button.
+ */
+export function createOwnChanges() {
+  const pending: string[] = [];
+  return {
+    /** The app changed the address to this one; its `hashchange` is still to come. */
+    add(hash: string): void {
+      pending.push(hash);
+    },
+    /** For each `hashchange`: whether the app caused it. */
+    take(hash: string): boolean {
+      const i = pending.indexOf(hash);
+      if (i < 0) return false;
+      pending.splice(i, 1);
+      return true;
+    },
+  };
+}

@@ -5,6 +5,14 @@ All notable changes to the Ogmara web application will be documented in this fil
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.91.1] - 2026-12-26
+
+### Fixed
+
+- **A link pasted into the open tab of a phone browser stayed hidden behind the menu.** Its page
+  is shown now, also when the browser's back button leads to a page while the menu is open.
+- "Channel settings" in the menu of a channel opened behind the channel list on a phone.
+
 ## [0.91.0] - 2026-12-26
 
 ### Changed

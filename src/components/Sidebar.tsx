@@ -1555,7 +1555,7 @@ export const Sidebar: Component<{ onNavigate?: () => void }> = (props) => {
           <button class="context-menu-item" onClick={() => {
             const ctx = contextMenu();
             setContextMenu(null);
-            if (ctx) navigate(`/chat/${ctx.channelId}/settings`);
+            if (ctx) go(`/chat/${ctx.channelId}/settings`);
           }}>
             ⚙ {t('channel_settings')}
           </button>
