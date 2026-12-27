@@ -64,6 +64,8 @@ export const ChannelCreateView: Component = () => {
       return;
     }
 
+    if (!me) return;
+
     setSubmitting(true);
     setError('');
     setInterrupted(null);
@@ -74,7 +76,7 @@ export const ChannelCreateView: Component = () => {
       if (!isPrivate) {
         // Public/ReadOnly channels: on-chain SC call → extract channel_id from event
         setStatus('Submitting on-chain transaction...');
-        const txHash = await createChannelOnChain(s, channelType());
+        const txHash = await createChannelOnChain(s, channelType(), me);
 
         setStatus('Waiting for confirmation...');
         channelId = await getChannelIdFromTx(txHash, s);

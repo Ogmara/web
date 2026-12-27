@@ -1029,7 +1029,9 @@ const NewsCard: Component<{
     setTipPending(true);
     try {
       const msgId = ensureHexMsgId(props.post.msg_id);
-      const txHash = await sendTip(props.post.author, msgId, 0, tipNote(), amount);
+      const wallet = walletAddress();
+      if (!wallet) return;
+      const txHash = await sendTip(props.post.author, msgId, 0, tipNote(), amount, wallet);
       setTipTxHash(txHash);
       setTipAmount('1');
       setTipNote('');

@@ -1,0 +1,131 @@
+/**
+ * Every transaction is signed and paid by the wallet connected in the app, never by
+ * another account that happens to be selected in the Klever Extension.
+ * Run: node --conditions=browser --test src/lib/kleverWalletCheck.test.ts
+ */
+import { test, beforeEach } from 'node:test';
+import assert from 'node:assert/strict';
+import { registerHooks } from 'node:module';
+
+// The app's imports have no file ending and import JSON; the bundler handles both.
+registerHooks({
+  resolve: (specifier, context, next) => {
+    try { return next(specifier, context); } catch (e) {
+      if (!specifier.startsWith('.')) throw e;
+      return next(`${specifier}.ts`, context);
+    }
+  },
+  load: (url, context, next) =>
+    next(url, url.endsWith('.json') ? { ...context, importAttributes: { type: 'json' } } : context),
+});
+
+const CONNECTED = 'klv1505dheexg7wrfhqezuwupnjgdhd2rmr7ajvk5ew6m3shjgacglsqsnnjlz';
+const OTHER = 'klv166d0hmfqna636n6tdnw82wqn799mxfwfq3jvcv7gvwau4zzfqlpsknjuxl';
+const DEVICE = '7393bfb6908e32ca0e27d6029e7b9da9a4c08fa868e0eb4c1c35ccf4b7427114';
+
+const store = new Map<string, string>();
+const g = globalThis as any;
+g.localStorage = {
+  getItem: (k: string) => store.get(k) ?? null,
+  setItem: (k: string, v: string) => void store.set(k, String(v)),
+  removeItem: (k: string) => void store.delete(k),
+  key: (i: number) => [...store.keys()][i] ?? null,
+  get length() { return store.size; },
+};
+// Request timeouts must not keep the finished test running.
+const realTimeout = g.setTimeout;
+g.setTimeout = (...a: any[]) => { const t = realTimeout(...a); t.unref(); return t; };
+let selected = CONNECTED;
+let calls: string[] = [];
+let built: any = null;
+g.window = globalThis;
+g.location = { hostname: 'localhost', origin: 'http://localhost', protocol: 'http:' };
+g.kleverWeb = {
+  initialize: async () => void calls.push('initialize'),
+  getWalletAddress: async () => selected,
+  buildTransaction: async (contracts: any, data: any) => { calls.push('build'); built = { contracts, data }; return {}; },
+  signTransaction: async (tx: any) => { calls.push('sign'); return tx; },
+  broadcastTransactions: async () => { calls.push('broadcast'); return { data: { txsHashes: ['aa'.repeat(32)] } }; },
+};
+/** Who the built-in wallet asked the Klever node to build a transaction for. */
+let senders: string[] = [];
+g.fetch = async (url: string, init?: any) => {
+  if (String(url).includes('/transaction/send')) {
+    senders.push(JSON.parse(init.body).sender);
+    return new Response(JSON.stringify({ error: 'stop here' }), { status: 400 });
+  }
+  if (String(url).includes('/address/')) return new Response(JSON.stringify({ data: { account: { nonce: 1 } } }));
+  // The delegation lookup before a revoke: "not found" under every spelling.
+  return new Response(JSON.stringify({ data: { data: { returnData: [] } } }));
+};
+// As much of IndexedDB as the vault uses.
+const slots = new Map<string, unknown>();
+const answer = (result: unknown) => {
+  const req: any = { result };
+  queueMicrotask(() => req.onsuccess?.());
+  return req;
+};
+g.indexedDB = {
+  open: () => answer({
+    close() {},
+    transaction: () => {
+      const tx: any = { objectStore: () => ({
+        get: (k: string) => answer(slots.get(k)),
+        put: (v: unknown, k: string) => { slots.set(k, v); return answer(k); },
+      }) };
+      realTimeout(() => tx.oncomplete?.(), 0);
+      return tx;
+    },
+  }),
+};
+
+const klever = await import('./klever.ts');
+const { vaultStore } = await import('./vault.ts');
+const { WalletSigner, signDeviceDelegation } = await import('@ogmara/sdk');
+const proof = await signDeviceDelegation(await WalletSigner.fromHex('33'.repeat(32)), {
+  contract: klever.contractAddress(), wallet: CONNECTED,
+});
+
+const payments: Record<string, () => Promise<string>> = {
+  register: () => klever.registerUser(CONNECTED),
+  createChannel: () => klever.createChannelOnChain('test', 0, CONNECTED),
+  delegateDevice: () => klever.delegateDevice(proof, CONNECTED),
+  revokeDevice: () => klever.revokeDevice(DEVICE, CONNECTED),
+  updatePublicKey: () => klever.updatePublicKey(DEVICE, CONNECTED),
+  tip: () => klever.sendTip(OTHER, '', 0, '', 1, CONNECTED),
+};
+
+beforeEach(() => { selected = CONNECTED; calls = []; built = null; senders = []; klever.setBuiltinWalletActive(false); });
+
+for (const [name, pay] of Object.entries(payments)) {
+  test(`${name}: refused before anything is built when another account is selected`, async () => {
+    selected = OTHER;
+    await assert.rejects(pay(), /Another account is selected/);
+    assert.deepEqual(calls, ['initialize']);
+  });
+
+  test(`${name}: signed when the connected wallet is selected`, async () => {
+    assert.equal(await pay(), 'aa'.repeat(32));
+    assert.deepEqual(calls, ['initialize', 'build', 'sign', 'broadcast']);
+    if (name !== 'tip') assert.ok(atob(built.data[0]).startsWith(`${name}@`));
+  });
+
+  test(`${name}: a built-in wallet that is not there never falls back to the extension`, async () => {
+    klever.setBuiltinWalletActive(true);
+    await assert.rejects(pay());
+    assert.deepEqual(calls, []);
+  });
+}
+
+test('built-in wallet: it pays for itself, and nothing is sent for one it replaced', async () => {
+  const first = await vaultStore('11'.repeat(32));
+  klever.setBuiltinWalletActive(true);
+  await assert.rejects(klever.createChannelOnChain('test', 0, first), /stop here/);
+  assert.deepEqual(senders, [first]);
+
+  await vaultStore('22'.repeat(32));
+  await assert.rejects(klever.createChannelOnChain('test', 0, first), /active wallet changed/);
+  await assert.rejects(klever.sendTip(OTHER, '', 0, '', 1, first), /active wallet changed/);
+  assert.deepEqual(senders, [first]);
+  assert.deepEqual(calls, []);
+});

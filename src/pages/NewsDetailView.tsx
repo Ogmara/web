@@ -347,8 +347,9 @@ export const NewsDetailView: Component = () => {
     setTipPending(true);
     try {
       const post = postData()?.post;
-      if (!post) return;
-      const txHash = await sendTip(post.author, msgId(), 0, tipNote(), amount);
+      const wallet = walletAddress();
+      if (!post || !wallet) return;
+      const txHash = await sendTip(post.author, msgId(), 0, tipNote(), amount, wallet);
       setTipTxHash(txHash);
       setTipAmount('1');
       setTipNote('');

@@ -12,7 +12,7 @@ const pages = { wallet: src('../pages/WalletView.tsx'), profile: src('../pages/U
 
 test('registering stores the key of the wallet, never the key the app signs with', () => {
   // With an external wallet the signer is only this device's key.
-  assert.match(src('./klever.ts'), /function registerUser\(\s*wallet: string,[\s\S]{0,600}?if \(builtinWalletActive && activeWalletAddress\(\) !== wallet\) throw new Error\([\s\S]{0,200}?stringToHex\(addressToPubkeyHex\(wallet\)\)/);
+  assert.match(src('./klever.ts'), /function registerUser\(\s*wallet: string,[\s\S]{0,400}?stringToHex\(addressToPubkeyHex\(wallet\)\)/);
   assert.match(pages.wallet, /const registering = walletAddress\(\);[\s\S]*?registerUser\(registering, \{/);
   assert.match(pages.profile, /const wallet = walletAddress\(\);[\s\S]*?registerUser\(wallet, \{/);
   for (const page of Object.values(pages)) assert.doesNotMatch(page, /registerUser\([^,]*publicKeyHex/);
@@ -28,15 +28,12 @@ test('linking by transaction is offered to registered wallets only, revoking to 
   assert.ok(form.indexOf('onClick={handleRevoke}') > end);
 });
 
-test('the extension must have the wallet selected that the call is made for', () => {
-  const klever = src('./klever.ts');
-  const send = klever.slice(klever.indexOf('async function invokeContractViaExtension'));
-  const check = send.indexOf('getWalletAddress()) !== params.wallet');
-  assert.ok(check > 0 && check < send.indexOf('buildTransaction('), 'checked before anything is built');
-  for (const name of ['register', 'delegateDevice']) {
-    const call = klever.slice(klever.indexOf(`functionName: '${name}'`));
-    assert.match(call.slice(0, call.indexOf('});')), /\n    wallet,\n/);
-  }
+test('pages name the wallet connected in the app for every payment', () => {
+  const news = [src('../pages/NewsView.tsx'), src('../pages/NewsDetailView.tsx')];
+  for (const page of news) assert.match(page, /const wallet = walletAddress\(\);[\s\S]{0,120}?await sendTip\([^;]*, wallet\);/);
+  assert.match(pages.wallet, /const wallet = walletAddress\(\);[\s\S]{0,500}?await revokeDevice\(key, wallet\);/);
+  assert.match(pages.wallet, /const wallet = walletAddress\(\);[\s\S]{0,400}?await delegateDevice\(proof, wallet\);/);
+  assert.match(src('../pages/ChannelCreateView.tsx'), /const me = walletAddress\(\);[\s\S]*?createChannelOnChain\(s, channelType\(\), me\);/);
 });
 
 test('a registration check that another one replaced writes nothing', () => {

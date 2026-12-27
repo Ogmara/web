@@ -116,10 +116,9 @@ export function setKleverNetwork(network: string): void {
 // --- Signals ---
 
 const [kleverAvailable, setKleverAvailable] = createSignal(false);
-const [kleverAddress, setKleverAddress] = createSignal<string | null>(null);
 const [kleverConnecting, setKleverConnecting] = createSignal(false);
 
-export { kleverAvailable, kleverAddress, kleverConnecting };
+export { kleverAvailable, kleverConnecting };
 
 /**
  * Set by auth.ts whenever the active wallet source changes. When true, all
@@ -176,9 +175,7 @@ export async function connectExtension(): Promise<string> {
     ]).finally(() => clearTimeout(timeoutId!));
     window.kleverWeb.provider = kleverProvider;
     await window.kleverWeb.initialize();
-    const address = await window.kleverWeb.getWalletAddress();
-    setKleverAddress(address);
-    return address;
+    return await window.kleverWeb.getWalletAddress();
   } finally {
     setKleverConnecting(false);
   }
@@ -277,8 +274,8 @@ interface ScInvokeParams {
   args: string[];
   /** KLV amount to send in atomic units (1 KLV = 1_000_000). */
   value?: number;
-  /** The wallet the call is made for; the extension must have it selected. */
-  wallet?: string;
+  /** The wallet connected in the app: only it may sign and pay. */
+  wallet: string;
 }
 
 // --- Vault-based transaction building (built-in wallet, no extension) ---
@@ -501,6 +498,7 @@ async function invokeContractViaVault(params: ScInvokeParams): Promise<string> {
   if (!scAddress) {
     throw new Error('Smart contract address not configured');
   }
+  requireBuiltinWallet(params.wallet);
   const callData = [params.functionName, ...params.args].join('@');
   const payload: Record<string, unknown> = {
     scType: 0, // InvokeContract
@@ -517,25 +515,40 @@ async function invokeContractViaVault(params: ScInvokeParams): Promise<string> {
   return buildSignBroadcastViaVault([{ type: 63, payload }], [btoa(callData)]);
 }
 
+/** Refuse if the built-in wallet that would sign is not `wallet` (account switched meanwhile). */
+function requireBuiltinWallet(wallet: string): void {
+  const signer = requireVaultSigner();
+  if ((signer.walletAddress || signer.address) !== wallet) {
+    throw new Error('The active wallet changed; nothing was sent');
+  }
+}
+
+/**
+ * Make the extension ready to sign for `wallet`, or refuse. It signs with the
+ * account selected in IT, which can differ from the one connected here: that
+ * account would pay, and own what the transaction creates.
+ */
+async function requireExtensionWallet(wallet: string) {
+  const extension = window.kleverWeb;
+  if (!extension) throw new Error('Klever Extension not available');
+  // Set network provider and initialize before building TXs
+  extension.provider = kleverProvider;
+  await extension.initialize();
+  if ((await extension.getWalletAddress()) !== wallet) {
+    throw new Error('Another account is selected in the Klever Extension');
+  }
+  return extension;
+}
+
 /**
  * Build, sign, and broadcast a smart contract invocation via Klever Extension.
  * Returns the transaction hash.
  */
 async function invokeContractViaExtension(params: ScInvokeParams): Promise<string> {
-  if (!window.kleverWeb) {
-    throw new Error('Klever Extension not available');
-  }
   if (!scAddress) {
     throw new Error('Smart contract address not configured');
   }
-  // Set network provider and initialize before building TXs
-  window.kleverWeb.provider = kleverProvider;
-  await window.kleverWeb.initialize();
-  // The extension signs with the account selected in IT, which can differ from
-  // the one connected here: that account would pay, with the arguments of this one.
-  if (params.wallet && (await window.kleverWeb.getWalletAddress()) !== params.wallet) {
-    throw new Error('Another account is selected in the Klever Extension');
-  }
+  const extension = await requireExtensionWallet(params.wallet);
 
   // Encode function call: "functionName@hexArg1@hexArg2..." then base64
   const callData = [params.functionName, ...params.args].join('@');
@@ -554,11 +567,11 @@ async function invokeContractViaExtension(params: ScInvokeParams): Promise<strin
   };
 
   try {
-    const unsignedTx = await window.kleverWeb.buildTransaction([{
+    const unsignedTx = await extension.buildTransaction([{
       type: 63, // SmartContract
       payload,
     }], [btoa(callData)]);
-    const signedTx = await window.kleverWeb.signTransaction(unsignedTx);
+    const signedTx = await extension.signTransaction(unsignedTx);
     return await broadcast(signedTx);
   } catch (err: any) {
     const detail = err?.data?.error || err?.message || String(err);
@@ -689,9 +702,6 @@ export async function registerUser(
   // The SC expects a ManagedBuffer containing the 64-char hex string.
   // The VM's @ encoding decodes hex to raw bytes, so we hex-encode the
   // ASCII string so it arrives as 64 bytes (the hex chars themselves).
-  // Never pay with an account switched to meanwhile (the fee lookup takes a moment).
-  // With the extension, the account selected there is checked right before it signs.
-  if (builtinWalletActive && activeWalletAddress() !== wallet) throw new Error('The active wallet changed; nothing was sent');
   const args = [stringToHex(addressToPubkeyHex(wallet))];
   // `via_node` is an OptionalValue tail argument, encoded by PRESENCE: append
   // it to credit a node, omit it entirely for the treasury. Sending an empty
@@ -711,11 +721,13 @@ export async function registerUser(
  * Cost: ~4.8 KLV.
  * @param slug - Channel slug (lowercase alphanumeric + hyphens)
  * @param channelType - 0 = Public, 1 = ReadPublic
+ * @param wallet - The connected wallet: it pays and owns the channel
  */
-export async function createChannelOnChain(slug: string, channelType: number): Promise<string> {
+export async function createChannelOnChain(slug: string, channelType: number, wallet: string): Promise<string> {
   return invokeContract({
     functionName: 'createChannel',
     args: [stringToHex(slug), numberToHex(channelType)],
+    wallet,
   });
 }
 
@@ -760,6 +772,7 @@ function sleep(ms: number): Promise<void> {
  * @param _channelId - unused for now
  * @param note - Optional note (encoded as memo)
  * @param amountKlv - Tip amount in KLV
+ * @param wallet - The connected wallet: it pays the tip
  */
 export async function sendTip(
   recipient: string,
@@ -767,26 +780,24 @@ export async function sendTip(
   _channelId: number,
   note: string,
   amountKlv: number,
+  wallet: string,
 ): Promise<string> {
   const amountAtomic = Math.round(amountKlv * 1_000_000); // KLV has 6 decimal places
   const txData = note ? [encodeTransferNote(note)] : undefined;
 
   if (builtinWalletActive) {
+    requireBuiltinWallet(wallet);
     return buildSignBroadcastViaVault(
       [{ type: 0, payload: { receiver: recipient, amount: amountAtomic, kda: 'KLV' } }],
       txData,
     );
   }
 
-  if (!window.kleverWeb) {
-    throw new Error('Klever Extension not available');
-  }
-  window.kleverWeb.provider = kleverProvider;
-  await window.kleverWeb.initialize();
+  const extension = await requireExtensionWallet(wallet);
 
   // Build a direct KLV transfer (type 0)
   try {
-    const unsignedTx = await window.kleverWeb.buildTransaction([{
+    const unsignedTx = await extension.buildTransaction([{
       type: 0, // Transfer
       payload: {
         receiver: recipient,
@@ -794,7 +805,7 @@ export async function sendTip(
         kda: 'KLV',
       },
     }], txData);
-    const signedTx = await window.kleverWeb.signTransaction(unsignedTx);
+    const signedTx = await extension.signTransaction(unsignedTx);
     return await broadcast(signedTx);
   } catch (err: any) {
     const detail = err?.data?.error || err?.message || String(err);
@@ -810,15 +821,12 @@ export async function sendTip(
  * delegation is limited, so there is nothing narrower to offer.
  * @param proof - the device's own signature (contract 0.13.0). It is checked
  *   here first: the contract would refuse a bad one, but the fee is gone then.
+ * @param wallet - The connected wallet the device is linked to
  * @throws DeviceProofError for a proof the contract would refuse
  */
-export async function delegateDevice(proof: DeviceDelegationProof): Promise<string> {
-  const wallet = activeWalletAddress();
-  if (!wallet) throw new Error('No wallet connected');
+export async function delegateDevice(proof: DeviceDelegationProof, wallet: string): Promise<string> {
   const check = await verifyDeviceDelegation(proof, { contract: scAddress, wallet });
   if (check !== 'ok') throw new DeviceProofError(check);
-  // Never sign with an account switched to meanwhile.
-  if (activeWalletAddress() !== wallet) throw new Error('The active wallet changed; nothing was sent');
   return invokeContract({
     functionName: 'delegateDevice',
     args: [
@@ -837,12 +845,6 @@ export class DeviceProofError extends Error {
     this.name = 'DeviceProofError';
     this.reason = reason;
   }
-}
-
-/** The wallet that signs transactions right now. */
-function activeWalletAddress(): string | null {
-  const signer = builtinWalletActive ? requireVaultSigner() : null;
-  return signer ? signer.walletAddress || signer.address : kleverAddress();
 }
 
 /** The contract transactions go to: what a device's proof must name. */
@@ -871,17 +873,14 @@ async function hasUnrevokedDelegation(wallet: string, key: string): Promise<bool
  * Revoke a device delegation, under the spelling the key was delegated with
  * (see `activeKeySpelling`).
  * @param devicePubKeyHex - 64-char hex Ed25519 public key to revoke
+ * @param wallet - The connected wallet the device is linked to
  */
-export async function revokeDevice(devicePubKeyHex: string): Promise<string> {
-  const wallet = activeWalletAddress();
-  const key = wallet
-    ? await activeKeySpelling(devicePubKeyHex, (k) => hasUnrevokedDelegation(wallet, k))
-    : devicePubKeyHex.toLowerCase();
-  // The lookup takes a moment; never sign with an account switched to meanwhile.
-  if (activeWalletAddress() !== wallet) throw new Error('The active wallet changed; nothing was sent');
+export async function revokeDevice(devicePubKeyHex: string, wallet: string): Promise<string> {
+  const key = await activeKeySpelling(devicePubKeyHex, (k) => hasUnrevokedDelegation(wallet, k));
   return invokeContract({
     functionName: 'revokeDevice',
     args: [publicKeyArg(key)],
+    wallet,
   });
 }
 
@@ -899,11 +898,13 @@ export function waitForTxResult(txHash: string): Promise<boolean> {
 /**
  * Update the user's public key on-chain (key rotation).
  * @param newPublicKeyHex - 64-char hex of the new public key
+ * @param wallet - The connected wallet
  */
-export async function updatePublicKey(newPublicKeyHex: string): Promise<string> {
+export async function updatePublicKey(newPublicKeyHex: string, wallet: string): Promise<string> {
   return invokeContract({
     functionName: 'updatePublicKey',
     args: [publicKeyArg(newPublicKeyHex.toLowerCase())],
+    wallet,
   });
 }
 

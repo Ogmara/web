@@ -30,7 +30,6 @@ import { decodeDeviceLinkCode, signDeviceDelegation, type DeviceDelegationProof 
 import { vaultExportKey, deviceVaultGetSigner, deviceVaultInit } from '../lib/vault';
 import {
   kleverAvailable,
-  kleverAddress,
   kleverConnecting,
   connectExtension,
   registerUser,
@@ -143,23 +142,25 @@ export const WalletView: Component = () => {
   };
 
   /** This browser's own device key agrees to the connected wallet. */
-  const ownDeviceProof = async () => {
-    const [device, wallet] = [deviceVaultGetSigner() ?? (await deviceVaultInit()), kleverAddress()];
-    if (!device || !wallet) throw new Error(t('device_link_failed'));
+  const ownDeviceProof = async (wallet: string) => {
+    const device = deviceVaultGetSigner() ?? (await deviceVaultInit());
+    if (!device) throw new Error(t('device_link_failed'));
     return signDeviceDelegation(device, { contract: contractAddress(), wallet });
   };
 
-  const handleDelegate = async (makeProof: () => Promise<DeviceDelegationProof | null>) => {
+  const handleDelegate = async (makeProof: (wallet: string) => Promise<DeviceDelegationProof | null>) => {
     setError('');
     setTxPending(true);
     setTxResult(null);
     try {
-      const proof = await makeProof();
+      const wallet = walletAddress();
+      if (!wallet) throw new Error(t('device_link_failed'));
+      const proof = await makeProof(wallet);
       if (!proof) {
         setError(t('wallet_link_code_invalid'));
         return;
       }
-      const txHash = await delegateDevice(proof);
+      const txHash = await delegateDevice(proof, wallet);
       await trackTx(txHash);
       setLinkCodeInput('');
     } catch (e: any) {
@@ -173,6 +174,8 @@ export const WalletView: Component = () => {
 
   const handleRevoke = async () => {
     setError('');
+    const wallet = walletAddress();
+    if (!wallet) return;
     const key = revokeKeyInput().trim();
     if (!/^[0-9a-fA-F]{64}$/.test(key)) {
       setError(t('wallet_device_key_invalid'));
@@ -181,7 +184,7 @@ export const WalletView: Component = () => {
     setTxPending(true);
     setTxResult(null);
     try {
-      const txHash = await revokeDevice(key);
+      const txHash = await revokeDevice(key, wallet);
       await trackTx(txHash);
       setRevokeKeyInput('');
     } catch (e: any) {
