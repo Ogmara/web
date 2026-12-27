@@ -528,7 +528,7 @@ function requireBuiltinWallet(wallet: string): void {
  * account selected in IT, which can differ from the one connected here: that
  * account would pay, and own what the transaction creates.
  */
-async function requireExtensionWallet(wallet: string) {
+async function requireExtensionWallet(wallet: string): Promise<KleverWeb> {
   const extension = window.kleverWeb;
   if (!extension) throw new Error('Klever Extension not available');
   // Set network provider and initialize before building TXs
@@ -540,6 +540,32 @@ async function requireExtensionWallet(wallet: string) {
   return extension;
 }
 
+/** Refuse a transaction that `wallet` does not send and pay (`RawData.Sender`: its public key, base64). */
+function requireSender(tx: any, wallet: string): void {
+  const sender = tx?.RawData?.Sender;
+  let hex = '';
+  try {
+    hex = Array.from(atob(sender), (c) => c.charCodeAt(0).toString(16).padStart(2, '0')).join('');
+  } catch { /* no readable sender: refused below */ }
+  if (hex !== addressToPubkeyHex(wallet)) {
+    throw new Error('Another account is selected in the Klever Extension');
+  }
+}
+
+/**
+ * Build, sign and broadcast through the extension, paid by `wallet` or not at
+ * all. The transaction itself is checked, once before signing and once right
+ * before it is sent, so this does not rely on which account the extension reports.
+ */
+async function sendViaExtension(wallet: string, contracts: unknown[], data?: unknown[]): Promise<string> {
+  const extension = await requireExtensionWallet(wallet);
+  const unsignedTx = await extension.buildTransaction(contracts, data);
+  requireSender(unsignedTx, wallet);
+  const signedTx = await extension.signTransaction(unsignedTx);
+  requireSender(signedTx, wallet);
+  return broadcast(signedTx);
+}
+
 /**
  * Build, sign, and broadcast a smart contract invocation via Klever Extension.
  * Returns the transaction hash.
@@ -548,7 +574,6 @@ async function invokeContractViaExtension(params: ScInvokeParams): Promise<strin
   if (!scAddress) {
     throw new Error('Smart contract address not configured');
   }
-  const extension = await requireExtensionWallet(params.wallet);
 
   // Encode function call: "functionName@hexArg1@hexArg2..." then base64
   const callData = [params.functionName, ...params.args].join('@');
@@ -567,12 +592,10 @@ async function invokeContractViaExtension(params: ScInvokeParams): Promise<strin
   };
 
   try {
-    const unsignedTx = await extension.buildTransaction([{
+    return await sendViaExtension(params.wallet, [{
       type: 63, // SmartContract
       payload,
     }], [btoa(callData)]);
-    const signedTx = await extension.signTransaction(unsignedTx);
-    return await broadcast(signedTx);
   } catch (err: any) {
     const detail = err?.data?.error || err?.message || String(err);
     console.error('[Klever SC]', { scAddress, callData, payload, error: detail });
@@ -793,11 +816,9 @@ export async function sendTip(
     );
   }
 
-  const extension = await requireExtensionWallet(wallet);
-
   // Build a direct KLV transfer (type 0)
   try {
-    const unsignedTx = await extension.buildTransaction([{
+    return await sendViaExtension(wallet, [{
       type: 0, // Transfer
       payload: {
         receiver: recipient,
@@ -805,8 +826,6 @@ export async function sendTip(
         kda: 'KLV',
       },
     }], txData);
-    const signedTx = await extension.signTransaction(unsignedTx);
-    return await broadcast(signedTx);
   } catch (err: any) {
     const detail = err?.data?.error || err?.message || String(err);
     console.error('[Klever Tip]', { recipient, amountAtomic, error: detail });

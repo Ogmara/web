@@ -36,6 +36,14 @@ g.localStorage = {
 const realTimeout = g.setTimeout;
 g.setTimeout = (...a: any[]) => { const t = realTimeout(...a); t.unref(); return t; };
 let selected = CONNECTED;
+/** What happens in the extension while it builds, and while its window is open. */
+let duringBuild = () => {};
+let duringSign = () => {};
+let withSender = (tx: any) => tx;
+/** A transaction as the Klever node builds it for the account selected right now. */
+const txOfSelected = () => withSender({
+  RawData: { Sender: Buffer.from(klever.addressToPubkeyHex(selected), 'hex').toString('base64') },
+});
 let calls: string[] = [];
 let built: any = null;
 g.window = globalThis;
@@ -43,8 +51,8 @@ g.location = { hostname: 'localhost', origin: 'http://localhost', protocol: 'htt
 g.kleverWeb = {
   initialize: async () => void calls.push('initialize'),
   getWalletAddress: async () => selected,
-  buildTransaction: async (contracts: any, data: any) => { calls.push('build'); built = { contracts, data }; return {}; },
-  signTransaction: async (tx: any) => { calls.push('sign'); return tx; },
+  buildTransaction: async (contracts: any, data: any) => { calls.push('build'); built = { contracts, data }; duringBuild(); return txOfSelected(); },
+  signTransaction: async () => { calls.push('sign'); duringSign(); return { ...txOfSelected(), Signature: ['x'] }; },
   broadcastTransactions: async () => { calls.push('broadcast'); return { data: { txsHashes: ['aa'.repeat(32)] } }; },
 };
 /** Who the built-in wallet asked the Klever node to build a transaction for. */
@@ -95,7 +103,7 @@ const payments: Record<string, () => Promise<string>> = {
   tip: () => klever.sendTip(OTHER, '', 0, '', 1, CONNECTED),
 };
 
-beforeEach(() => { selected = CONNECTED; calls = []; built = null; senders = []; klever.setBuiltinWalletActive(false); });
+beforeEach(() => { duringBuild = duringSign = () => {}; withSender = (tx) => tx; selected = CONNECTED; calls = []; built = null; senders = []; klever.setBuiltinWalletActive(false); });
 
 for (const [name, pay] of Object.entries(payments)) {
   test(`${name}: refused before anything is built when another account is selected`, async () => {
@@ -108,6 +116,27 @@ for (const [name, pay] of Object.entries(payments)) {
     assert.equal(await pay(), 'aa'.repeat(32));
     assert.deepEqual(calls, ['initialize', 'build', 'sign', 'broadcast']);
     if (name !== 'tip') assert.ok(atob(built.data[0]).startsWith(`${name}@`));
+  });
+
+  test(`${name}: refused when the account changes after the first check`, async () => {
+    duringBuild = () => { selected = OTHER; };
+    await assert.rejects(pay(), /Another account is selected/);
+    assert.deepEqual(calls, ['initialize', 'build']);
+  });
+
+  test(`${name}: never sent when the account changes while the extension's window is open`, async () => {
+    duringSign = () => { selected = OTHER; };
+    await assert.rejects(pay(), /Another account is selected/);
+    assert.deepEqual(calls, ['initialize', 'build', 'sign']);
+  });
+
+  test(`${name}: refused when the transaction names no readable sender`, async () => {
+    for (const RawData of [undefined, {}, { Sender: '' }, { Sender: '%%' }, { Sender: 5 }]) {
+      calls = [];
+      withSender = () => ({ RawData });
+      await assert.rejects(pay(), /Another account is selected/);
+      assert.deepEqual(calls, ['initialize', 'build']);
+    }
   });
 
   test(`${name}: a built-in wallet that is not there never falls back to the extension`, async () => {
