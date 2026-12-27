@@ -5,6 +5,28 @@ All notable changes to the Ogmara web application will be documented in this fil
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.93.0] - 2026-12-27
+
+Needs contract 0.13.0 for linking a device by transaction: the older contract refuses it, and the network fee is lost.
+
+### Security
+
+- **Linking a device by transaction needs the device's own signature** (contract 0.13.0). Before, any
+  registered wallet could claim a device of somebody else that was not linked yet. On the Wallet page, "Link this browser"
+  does it for the browser in use; for a bot, paste a link code made with sdk-js 0.77.0. It works
+  for one hour and only for that wallet, and is checked before anything is paid.
+
+### Fixed
+
+- **"Re-keying" without an end when two nodes had settled on different keys** for the same public channel.
+  If this device holds the key of the node in use, it now writes with that one. Otherwise the chat offers "Create a new
+  key", which reaches the members on both nodes, as desktop and mobile already do. When the app
+  moves to another node, it asks that node which key counts before it writes.
+
+### Removed
+
+- The unused starter of a K5 link, which could not work with the new contract.
+
 ## [0.92.0] - 2026-12-26
 
 ### Fixed

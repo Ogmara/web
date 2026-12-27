@@ -48,7 +48,7 @@ test('M13: the coverage record in the finally block is written only after the ac
   const g = fin.indexOf("guard('record coverage')");
   const w = fin.indexOf('wrappedToDevices.set(');
   assert.ok(g > 0 && w > g, 'guard precedes the write');
-  assert.match(fin, /if \(same\) wrappedToDevices\.set\(/);
+  assert.match(fin, /if \(same && nodeGeneration === nodeGen\) wrappedToDevices\.set\(/);
 });
 
 test('M17: fetchChannelKey checks the account after the fetch and BEFORE caching', () => {
@@ -255,7 +255,7 @@ test('send / cover policy goes through channelKeyCore (W2, M19) and establishmen
   assert.match(ens, /const bound = nodeHi \+ EPOCH_HEADROOM;\s+let best = await sendCandidate\(ctx, channelId, scope, scopeHex, guard, bound\);/);
   assert.match(ens, /if \(best\.provisional && earlyLive\.has\(ckey\(scopeHex, bestEpoch\)\)\) return/, 'early use only while its establishment runs');
   assert.doesNotMatch(crypto, /allowUnverified/, 'never the pre-arbitration fallback');
-  assert.match(crypto, /else if \(coverAllowedFor\(st, entry\) && !channelKeys\.checks\.isLost\(scopeHex, epoch, entry\.key\)\) \{/);
+  assert.match(crypto, /else if \(coverAllowedFor\(st, entry\) && !channelKeys\.needsCheck\(scopeHex, epoch, entry\.key\)\) \{/);
   const cover = fnBody(crypto, 'export async function coverChannelMembers');
   assert.match(cover, /await legacyMoveTarget\(channelId, scopeHex, guard, true\)/);
   assert.doesNotMatch(cover, /epoch \+ 1/, 'cover legacy move: planner target only');
@@ -349,7 +349,7 @@ test('post-quantum activation rotation (web 0.89.0): send rotates at once, cover
   // The send case checks the key against the activation BEFORE returning it.
   assert.match(ensure, /case 'send':[\s\S]*?predatesPqActivation\(channelId, sendKeyTs\(scopeHex, plan\.epoch, plan\.key\)\)[\s\S]*?rotateChannelKey\(channelId, plan\.epoch \+ 1[\s\S]*?return 'rekeying';[\s\S]*?return \{ convKey: plan\.key/);
   // Cover / timer judge ONLY the trusted final key (an unverified node-served key never triggers or steers a rotation).
-  assert.match(fnBody(crypto, 'function trustedFinalKey'), /bestForSend\(scopeHex, \{ finalOnly: true, maxEpoch \}\)/);
+  assert.match(fnBody(crypto, 'function trustedFinalKey'), /channelKeys\.bestForSend\(scopeHex, maxEpoch\)/);
   // Only rotating channels, only after the activation, judged by key_ts.
   const pred = fnBody(crypto, 'function predatesPqActivation');
   assert.match(pred, /if \(!rotationAllowed\(channelId\)\) return false;/);

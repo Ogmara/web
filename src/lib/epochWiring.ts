@@ -551,8 +551,10 @@ function classify(p: EstablishParams, out: EstablishEpochKeyOutcome): EstablishR
       return { kind: 'rotate', nextEpoch: out.epoch + 1, reason: 'escalate', gated: true };
     case 'split':
       done();
-      // We hold this node's key; another node has a different one.
-      if (keepsKey(p)) return { kind: 'issue', issue: 'agree', reason: 'split' };
+      // This node and another one settled on different keys for good. Waiting
+      // changes nothing: only a new key, which the user confirms, reaches the
+      // members on both (as in desktop and mobile).
+      if (keepsKey(p)) return { kind: 'issue', issue: 'elsewhere', reason: 'split', epoch: out.epoch };
       io.log('channel epoch: SPLIT across nodes, rotating', { channelId, epoch: out.epoch });
       return { kind: 'rotate', nextEpoch: out.epoch + 1, reason: 'split', gated: true };
     case 'node_lagging':

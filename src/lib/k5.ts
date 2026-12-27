@@ -1,26 +1,16 @@
 /**
- * K5 Mobile Wallet integration — deep link flow for device delegation.
+ * K5 Mobile Wallet: detects a mobile browser and the return from a K5 link.
  *
- * K5 is Klever's mobile wallet app. On mobile browsers, we can't use the
- * browser extension, so we use deep links to delegate signing authority
- * from the K5 wallet to a device key generated in the browser.
- *
- * Flow:
- * 1. Web app generates a device keypair in vault
- * 2. Deep link to K5: klever://delegate?...
- * 3. K5 signs a delegateDevice TX on-chain
- * 4. User returns to web app via callback URL
- * 5. Web app uses the device key for L2 operations
+ * There is no K5 deep link that links a device. The one written for it was
+ * never used, and since contract 0.13.0 it could not work: the device has to
+ * sign for one wallet, and the browser does not know the K5 wallet yet.
  */
 
 import { createSignal } from 'solid-js';
-import { deviceVaultGenerate } from './vault';
 
 const [k5Available, setK5Available] = createSignal(false);
-const [k5Connecting, setK5Connecting] = createSignal(false);
-const [k5DelegationPending, setK5DelegationPending] = createSignal(false);
 
-export { k5Available, k5Connecting, k5DelegationPending };
+export { k5Available };
 
 /**
  * Detect if we're on a mobile browser where K5 deep links are available.
@@ -30,54 +20,6 @@ export function detectK5(): void {
   const ua = navigator.userAgent.toLowerCase();
   const isMobile = /android|iphone|ipad|ipod|mobile/.test(ua);
   setK5Available(isMobile);
-}
-
-/**
- * Build the callback URL for K5 to return to after delegation.
- * Uses the current page URL with a hash fragment for the delegation result.
- */
-function buildCallbackUrl(): string {
-  const base = window.location.origin + window.location.pathname;
-  return encodeURIComponent(`${base}#/wallet/k5-callback`);
-}
-
-/**
- * Initiate K5 wallet connection via deep link.
- *
- * 1. Generates a device keypair in the browser vault
- * 2. Opens the K5 deep link to request device delegation
- * 3. K5 will sign a delegateDevice TX on-chain
- * 4. User returns via callback URL
- *
- * @returns The device public key hex (to track the pending delegation)
- */
-export async function initiateK5Connection(): Promise<string> {
-  setK5Connecting(true);
-  setK5DelegationPending(true);
-
-  // Generate the device key in its OWN vault slot (never touches a built-in wallet)
-  const signer = await deviceVaultGenerate();
-  if (!signer) {
-    setK5Connecting(false);
-    throw new Error('Failed to generate device key');
-  }
-
-  const devicePubKeyHex = signer.publicKeyHex;
-  const callback = buildCallbackUrl();
-
-  // Permission bitmask: messages + channels + profile = 0x07
-  const permissions = '07';
-  // No expiry (permanent delegation)
-  const expiresAt = '0';
-
-  // Build the deep link URL
-  const deepLink = `klever://delegate?device_key=${devicePubKeyHex}&permissions=${permissions}&expires_at=${expiresAt}&callback=${callback}`;
-
-  // Open K5 wallet
-  window.location.href = deepLink;
-
-  setK5Connecting(false);
-  return devicePubKeyHex;
 }
 
 /**

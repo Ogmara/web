@@ -221,6 +221,8 @@ const floorThrottle = new AccountScopedThrottle(() => new CoalescingThrottle(Dat
 
 /** Which `(target, device)` we've wrapped the key to, per `${scopeHex}:${epoch}`. */
 const wrappedToDevices = new Map<string, Set<string>>();
+/** Raised by {@link noteNodeChanged}: a cover pass for the old node must not record its coverage for the new one. */
+let nodeGeneration = 0;
 /** Last normal / urgent cover pass per channel (see `coverAllowed`). */
 const lastCover = new Map<number, { pass: number; urgent: number }>();
 /** Last background adoption of a newer epoch's winner per channel, started by a send under an older key. */
@@ -358,6 +360,17 @@ function clearKeysOnSwitch(): void {
   wrappedToDevices.clear();
 }
 registerWalletSwitchReset(clearKeysOnSwitch);
+
+/**
+ * The app moved to another node without a reload: what the old one said about
+ * our keys, and which devices it holds wraps for, says nothing about this one.
+ */
+export function noteNodeChanged(): void {
+  nodeGeneration++;
+  channelKeys.checks.clear();
+  wrappedToDevices.clear();
+  lastCover.clear();
+}
 
 export function clearChannelKeyCache(): void {
   channelKeys.clear();
@@ -703,6 +716,7 @@ async function wrapKeyToMembers(
   const gate = await wrapGate();
   guard('wrap gate');
   noteNeedsUpdate(s, channelId, ctx.wallet, gate, targets);
+  const nodeGen = nodeGeneration;
   const covered = wrappedToDevices.get(ckey(scopeHex, epoch)) ?? new Set<string>();
   try {
     await publishEach(
@@ -753,7 +767,7 @@ async function wrapKeyToMembers(
     // account changed, in which case nothing is written for the new account.
     let same = true;
     try { guard('record coverage'); } catch { same = false; }
-    if (same) wrappedToDevices.set(ckey(scopeHex, epoch), covered);
+    if (same && nodeGeneration === nodeGen) wrappedToDevices.set(ckey(scopeHex, epoch), covered);
   }
 }
 
@@ -1153,7 +1167,7 @@ export async function coverChannelMembers(
           // check above; it must not reach new devices either. (A legacy entry
           // has no pair and falls through to the rotate branch below.)
           e2elog('channel cover skipped: key predates PQ activation', { channelId, epoch });
-        } else if (coverAllowedFor(st, entry) && !channelKeys.checks.isLost(scopeHex, epoch, entry.key)) {
+        } else if (coverAllowedFor(st, entry) && !channelKeys.needsCheck(scopeHex, epoch, entry.key)) {
           await wrapKeyToMembers(ctx, channelId, scopeHex, entry, epoch, missing, guard);
           e2elog('channel cover: wrapped to new devices', { channelId, count: missing.length });
         } else if (isLegacyEpoch(channelKeys, scopeHex, epoch, entry) && rotationAllowed(channelId) && !session.busy(channelId)) {
@@ -1254,12 +1268,12 @@ function predatesPqActivation(channelId: number, keyTs: number | undefined): boo
 
 /**
  * The channel's TRUSTED FINAL key within the node bound (what a send would use,
- * `bestForSend({finalOnly})`) — the only key the activation check judges
+ * `ChannelKeys.bestForSend`) — the only key the activation check judges
  * (protocol §8.1.6, 05 §8.4 5a): an unverified node-served key must neither
  * trigger nor suppress a rotation, nor push its target. Key material wiped.
  */
 function trustedFinalKey(scopeHex: string, maxEpoch: number): { epoch: number; keyTs: number | undefined } | null {
-  const t = channelKeys.ring.bestForSend(scopeHex, { finalOnly: true, maxEpoch });
+  const t = channelKeys.bestForSend(scopeHex, maxEpoch);
   if (!t) return null;
   t.key.fill(0);
   return { epoch: t.epoch, keyTs: t.pair?.keyTs };
@@ -1447,12 +1461,10 @@ export async function createNewChannelKey(channelId: number, isPrivate: boolean 
     }
     const scopeHex = toHex(computeChannelScope(channelId));
     const hasKey = () => {
-      const t = channelKeys.ring.bestForSend(scopeHex, { finalOnly: true, maxEpoch: info.epoch + EPOCH_HEADROOM });
+      const t = channelKeys.bestForSend(scopeHex, info.epoch + EPOCH_HEADROOM);
       if (!t) return false;
-      // As in `decideSend`: a key the node refused in favour of another one is no key to send with.
-      const usable = t.epoch >= info.epoch && !channelKeys.checks.isLost(scopeHex, t.epoch, t.key);
       t.key.fill(0);
-      return usable;
+      return t.epoch >= info.epoch;
     };
     if (info.state !== 'arbitrated' || hasKey()) {
       clearKeyElsewhere(s, channelId); // nothing to replace: the next send seeds / moves / uses the key

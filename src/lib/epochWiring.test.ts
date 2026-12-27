@@ -379,6 +379,24 @@ test('split: another node holding a different FINAL winner → gated rotation (n
   }
 });
 
+test('split in a channel that keeps its key: the user is offered a new one, and it reaches both nodes', async () => {
+  const setup = () => {
+    const [home, peer] = [new FakeNode(), new FakeNode()];
+    peer.publish(B, targets[1]!, new Uint8Array(32).fill(5), t - 10, 2);
+    t += FINALITY + 1;
+    return member(A, DEV_A, home, { peerCommitments: (e) => collectPeerCommitments(e, [async (ep) => peer.info(ep)]) });
+  };
+  const kept = await establishWithFollowUps(params(setup(), 2, { keepKey: true }), true);
+  assert.equal(kept.kind, 'issue');
+  if (kept.kind === 'issue') {
+    assert.equal(kept.issue, 'elsewhere', 'the notice with "Create a new key", not a dead end');
+    assert.equal(kept.epoch, 2, 'what the user confirms replacing');
+  }
+  const replaced = await establishWithFollowUps(params(setup(), 2, { keepKey: true, replaceEpoch: 2 }), true);
+  assert.equal(replaced.kind, 'key');
+  if (replaced.kind === 'key') assert.equal(replaced.key.epoch, 3);
+});
+
 test('PEER RULE: 403/404 skip, 401/network/5xx fail; [] when none or all 403/404; answers win; throw only with no answer + a failure', async () => {
   const ans: KeyCommitmentInfo = { channel_id: CH, epoch: 2, state: 'none', final: false, finality_ms: FINALITY };
   const e404 = async () => { throw new Error('API error (404): not a member'); };

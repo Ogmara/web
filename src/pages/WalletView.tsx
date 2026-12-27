@@ -25,7 +25,8 @@ import {
   setRegistrationStatus,
   getSigner,
 } from '../lib/auth';
-import { vaultExportKey } from '../lib/vault';
+import { decodeDeviceLinkCode, signDeviceDelegation, type DeviceDelegationProof } from '@ogmara/sdk';
+import { vaultExportKey, deviceVaultGetSigner, deviceVaultInit } from '../lib/vault';
 import {
   kleverAvailable,
   kleverAddress,
@@ -33,6 +34,8 @@ import {
   connectExtension,
   registerUser,
   delegateDevice,
+  DeviceProofError,
+  contractAddress,
   revokeDevice,
   waitForTxResult,
 } from '../lib/klever';
@@ -64,7 +67,7 @@ export const WalletView: Component = () => {
     }
   };
   const [showDelegation, setShowDelegation] = createSignal(false);
-  const [delegateKeyInput, setDelegateKeyInput] = createSignal('');
+  const [linkCodeInput, setLinkCodeInput] = createSignal('');
   const [revokeKeyInput, setRevokeKeyInput] = createSignal('');
 
   const handleGenerate = async () => {
@@ -134,21 +137,30 @@ export const WalletView: Component = () => {
     }
   };
 
-  const handleDelegate = async () => {
+  /** This browser's own device key agrees to the connected wallet. */
+  const ownDeviceProof = async () => {
+    const [device, wallet] = [deviceVaultGetSigner() ?? (await deviceVaultInit()), kleverAddress()];
+    if (!device || !wallet) throw new Error(t('device_link_failed'));
+    return signDeviceDelegation(device, { contract: contractAddress(), wallet });
+  };
+
+  const handleDelegate = async (makeProof: () => Promise<DeviceDelegationProof | null>) => {
     setError('');
-    const key = delegateKeyInput().trim();
-    if (!/^[0-9a-fA-F]{64}$/.test(key)) {
-      setError(t('wallet_device_key_invalid'));
-      return;
-    }
     setTxPending(true);
     setTxResult(null);
     try {
-      const txHash = await delegateDevice(key);
+      const proof = await makeProof();
+      if (!proof) {
+        setError(t('wallet_link_code_invalid'));
+        return;
+      }
+      const txHash = await delegateDevice(proof);
       await trackTx(txHash);
-      setDelegateKeyInput('');
+      setLinkCodeInput('');
     } catch (e: any) {
-      setError(e.message);
+      if (e instanceof DeviceProofError) {
+        setError(t(e.reason === 'expired' ? 'wallet_link_code_expired' : 'wallet_link_code_wrong_wallet'));
+      } else setError(e.message);
     } finally {
       setTxPending(false);
     }
@@ -299,18 +311,29 @@ export const WalletView: Component = () => {
           <Show when={showDelegation()}>
             <div class="delegation-form">
               <h4>{t('wallet_delegate_device')}</h4>
+              <Show when={walletSource() === 'klever-extension'}>
+                <p class="wallet-hint">{t('wallet_link_this_browser_hint')}</p>
+                <button
+                  class="wallet-btn primary"
+                  onClick={() => handleDelegate(ownDeviceProof)}
+                  disabled={txPending()}
+                >
+                  {t('wallet_link_this_browser')}
+                </button>
+              </Show>
+              <p class="wallet-hint">{t('wallet_link_code_hint')}</p>
               <input
                 type="text"
                 class="wallet-input"
-                placeholder="Device public key (64 hex chars)"
-                value={delegateKeyInput()}
-                onInput={(e) => setDelegateKeyInput(e.currentTarget.value)}
+                placeholder={t('wallet_link_code')}
+                value={linkCodeInput()}
+                onInput={(e) => setLinkCodeInput(e.currentTarget.value)}
               />
               <p class="wallet-hint">{t('wallet_delegate_full_access')}</p>
               <button
                 class="wallet-btn primary"
-                onClick={handleDelegate}
-                disabled={txPending() || delegateKeyInput().trim().length !== 64}
+                onClick={() => handleDelegate(async () => decodeDeviceLinkCode(linkCodeInput()))}
+                disabled={txPending() || !linkCodeInput().trim()}
               >
                 {t('wallet_delegate_device')}
               </button>

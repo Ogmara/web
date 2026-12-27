@@ -299,14 +299,82 @@ test('alternates + conflict: two different FINAL trusted keys at one epoch are b
   const { guard } = guardPair();
   assert.equal(cacheEstablishedKey(keys, SH, epochKey(1, key(1)), true, guard), 'stored');
   assert.equal(cacheEstablishedKey(keys, SH, epochKey(1, key(2), 2), true, guard), 'conflict', 'channelCrypto logs + gated heal');
-  assert.equal(primaryOf(keys, 1).first, 1, 'first seen stays primary');
-  assert.deepEqual(keys.ring.keysAt(SH, 1).map((x) => x[0]), [1, 2]);
+  assert.equal(primaryOf(keys, 1).first, 2, 'this node settled on the second one');
+  assert.deepEqual(keys.ring.keysAt(SH, 1).map((x) => x[0]), [1, 2], 'the keyring itself keeps the first one on top');
   const out = keys.ring.exportForVault();
   const fresh = new ChannelKeys(() => {});
   fresh.ring.importFromVault(out);
   assert.deepEqual(fresh.ring.keysAt(SH, 1).map((x) => x[0]).sort(), [1, 2]);
   assert.deepEqual(fresh.ring.epochs(SH), [1], 'alternates never create bogus slots');
   assert.deepEqual(valuesOf(fresh.ring.exportForVault()), valuesOf(out));
+});
+
+test('two nodes, two final keys for one epoch: the key of the node in use is sent under, also after switching back', async () => {
+  const keys = new ChannelKeys(() => {});
+  const { guard } = guardPair();
+  const sent = () => {
+    const t = keys.bestForSend(SH, 300);
+    const out = t && [t.epoch, t.key[0], t.final];
+    t?.key.fill(0);
+    return out;
+  };
+  cacheEstablishedKey(keys, SH, epochKey(1, key(1)), true, guard);
+  assert.deepEqual(sent(), [1, 1, true]);
+  // The second node refuses key 1; nothing else is held yet.
+  keys.checks.markLost(SH, 1, key(1));
+  assert.equal(sent(), null);
+  assert.equal(primaryOf(keys, 1).first, 1, 'still there to be checked and to decrypt');
+  // A key that is not final, or that a node merely served, is no replacement.
+  keys.put(SH, 1, key(3), { source: 'fetch', pair: pair(1, key(3)), verified: true });
+  assert.equal(sent(), null);
+  cacheEstablishedKey(keys, SH, epochKey(1, key(2), 2), true, guard);
+  assert.deepEqual(sent(), [1, 2, true]);
+  const plan = decideSend({
+    keys, scopeHex: SH, best: { epoch: 1, legacy: false }, check: 'sendable', effFloor: 0, nodeHighest: 1,
+    moveAllowed: false, busy: false, highestSeen: 1, useOlder: true, gateOk: () => false,
+  });
+  assert.equal(plan.kind === 'send' && plan.key[0], 2);
+  // Back on the first node (`noteNodeChanged`): nothing is sent before it was
+  // asked, then its own key is used, without fetching anything.
+  keys.checks.clear();
+  assert.equal(sent(), null);
+  let asked = 0;
+  const node = (won: Uint8Array, ts: number) => io({ getCommitment: async () => { asked++; return winner(1, won, ts, true); } });
+  assert.equal(await checkEntryCore(keys, SH, SCOPE, 1, node(key(1), 1), guard), 'sendable');
+  assert.deepEqual(sent(), [1, 1, true]);
+  // …and on the second one again, where the key on top of the keyring lost.
+  keys.checks.clear();
+  assert.equal(await checkEntryCore(keys, SH, SCOPE, 1, node(key(2), 2), guard), 'sendable');
+  assert.deepEqual(sent(), [1, 2, true]);
+  assert.equal(await checkEntryCore(keys, SH, SCOPE, 1, node(key(2), 2), guard), 'sendable');
+  assert.equal(asked, 2, 'asked once per node');
+});
+
+test('the winner is a key we hold that is not final yet: neither key is used meanwhile', async () => {
+  const keys = new ChannelKeys(() => {});
+  const { guard } = guardPair();
+  cacheEstablishedKey(keys, SH, epochKey(1, key(1)), true, guard);
+  keys.put(SH, 1, key(2), { source: 'establish', pair: pair(1, key(2), 2), verified: true });
+  keys.checks.markLost(SH, 1, key(1));
+  assert.equal(await checkEntryCore(keys, SH, SCOPE, 1, io({ getCommitment: async () => winner(1, key(2), 2, false) }), guard), 'unconfirmed');
+  assert.equal(keys.bestForSend(SH, 300), null);
+  assert.equal(keys.needsCheck(SH, 1, keys.primary(SH, 1)!.key), true, 'nothing to cover with');
+  assert.equal(await checkEntryCore(keys, SH, SCOPE, 1, io({ getCommitment: async () => winner(1, key(2), 2, true) }), guard), 'sendable');
+  assert.equal(keys.bestForSend(SH, 300)?.key[0], 2);
+});
+
+test('the node settled on a third key: both held ones are refused, then the third is adopted', async () => {
+  const keys = new ChannelKeys(() => {});
+  const { guard } = guardPair();
+  cacheEstablishedKey(keys, SH, epochKey(1, key(1)), true, guard);
+  cacheEstablishedKey(keys, SH, epochKey(1, key(2), 2), true, guard);
+  keys.checks.markLost(SH, 1, key(2));
+  keys.checks.markLost(SH, 1, key(1));
+  const third = io({ getCommitment: async () => winner(1, key(3), 3, true) });
+  assert.equal(await checkEntryCore(keys, SH, SCOPE, 1, third, guard), 'mismatch', 'adopt');
+  assert.equal(keys.bestForSend(SH, 300), null);
+  cacheEstablishedKey(keys, SH, epochKey(1, key(3), 3), true, guard);
+  assert.equal(keys.bestForSend(SH, 300)?.key[0], 3);
 });
 
 test('cached-before-restore: a key fetched before the vault restore survives the next backup (union, never shrink)', () => {

@@ -471,6 +471,7 @@ async function recheckNode(): Promise<boolean> {
   if (chosenByUser || getDefaultNodeUrl() !== favorite || getCurrentNodeUrl() !== before) return true;
   if (best && best.url !== before) {
     switchNodeSilent(best.url);
+    import('./channelCrypto').then((m) => m.noteNodeChanged()).catch(() => { /* non-critical */ });
     // Uploads depend on the node.
     import('./media').then((m) => m.refreshMediaCapability()).catch(() => { /* non-critical */ });
   }

@@ -96,12 +96,15 @@ const MAX_CHECK_SLOTS = 8192;
 export class KeyCheckState {
   private readonly checks = new Map<string, { key: Uint8Array; at: number; result: KeyCheck }>();
   private readonly legacySlots = new Set<string>();
-  private readonly lost = new Map<string, Uint8Array>();
+  /** Keys the node in use refused (409), per slot. */
+  private readonly lost = new Map<string, Uint8Array[]>();
+  /** The key the node in use reported as the epoch's FINAL winner. */
+  private readonly settled = new Map<string, Uint8Array>();
 
   private bound(): void {
     if (this.checks.size > MAX_CHECK_SLOTS) this.clearChecks();
     if (this.legacySlots.size > MAX_CHECK_SLOTS) this.legacySlots.clear();
-    if (this.lost.size > MAX_CHECK_SLOTS) this.clearAllLost();
+    if (this.lost.size > MAX_CHECK_SLOTS || this.settled.size > MAX_CHECK_SLOTS) this.clearVerdicts();
   }
 
   /** A check result for `key` at the slot that is younger than {@link CHECK_TTL_MS}. */
@@ -130,8 +133,13 @@ export class KeyCheckState {
   /** The node refused `key` at the epoch (409 on a cover): never send / cover with it until a fresh check says otherwise. */
   markLost(scopeHex: string, epoch: number, key: Uint8Array): void {
     const s = slotOf(scopeHex, epoch);
-    this.lost.get(s)?.fill(0);
-    this.lost.set(s, key.slice());
+    this.unlose(scopeHex, epoch, key);
+    this.lost.set(s, [...(this.lost.get(s) ?? []), key.slice()]);
+    const won = this.settled.get(s);
+    if (won && bytesEq(won, key)) {
+      won.fill(0);
+      this.settled.delete(s);
+    }
     const c = this.checks.get(s);
     if (c) {
       c.key.fill(0);
@@ -141,14 +149,35 @@ export class KeyCheckState {
   }
 
   isLost(scopeHex: string, epoch: number, key: Uint8Array): boolean {
-    const l = this.lost.get(slotOf(scopeHex, epoch));
-    return !!l && bytesEq(l, key);
+    const s = slotOf(scopeHex, epoch);
+    const won = this.settled.get(s);
+    return won ? !bytesEq(won, key) : (this.lost.get(s)?.some((l) => bytesEq(l, key)) ?? false);
   }
 
-  clearLost(scopeHex: string, epoch: number): void {
+  /** The node reports this key as the winner again (not final yet). */
+  unlose(scopeHex: string, epoch: number, key: Uint8Array): void {
     const s = slotOf(scopeHex, epoch);
-    this.lost.get(s)?.fill(0);
-    this.lost.delete(s);
+    const rest = this.lost.get(s)?.filter((l) => {
+      if (!bytesEq(l, key)) return true;
+      l.fill(0);
+      return false;
+    }) ?? [];
+    if (rest.length > 0) this.lost.set(s, rest);
+    else this.lost.delete(s);
+  }
+
+  /** The node in use reported `key` as the epoch's FINAL winner: every other key of the slot lost here. */
+  settle(scopeHex: string, epoch: number, key: Uint8Array): void {
+    this.unlose(scopeHex, epoch, key);
+    const s = slotOf(scopeHex, epoch);
+    const copy = key.slice();
+    this.settled.get(s)?.fill(0);
+    this.settled.set(s, copy);
+    this.bound();
+  }
+
+  isSettled(scopeHex: string, epoch: number): boolean {
+    return this.settled.has(slotOf(scopeHex, epoch));
   }
 
   private clearChecks(): void {
@@ -156,14 +185,17 @@ export class KeyCheckState {
     this.checks.clear();
   }
 
-  private clearAllLost(): void {
-    for (const k of this.lost.values()) k.fill(0);
+  private clearVerdicts(): void {
+    for (const l of this.lost.values()) for (const k of l) k.fill(0);
     this.lost.clear();
+    for (const k of this.settled.values()) k.fill(0);
+    this.settled.clear();
   }
 
+  /** Forget everything: all of it is what ONE node said (also called when the node changes). */
   clear(): void {
     this.clearChecks();
-    this.clearAllLost();
+    this.clearVerdicts();
     this.legacySlots.clear();
   }
 }
@@ -202,6 +234,7 @@ export class ChannelKeys {
     if (r === 'stored' || r === 'promoted' || r === 'conflict') {
       this.scopeSet.add(scopeHex);
       if (!before && this.exportableHeld(scopeHex, epoch, key)) this.onBackupable();
+      if (opts.final === true && (opts.source === 'establish' || opts.source === 'wrap')) this.checks.settle(scopeHex, epoch, key);
     }
     return r;
   }
@@ -231,15 +264,51 @@ export class ChannelKeys {
     const before = this.exportableHeld(scopeHex, epoch, key);
     const r = this.ring.markVerified(scopeHex, epoch, key, pair, opts);
     if ((r === 'verified' || r === 'promoted') && !before && this.exportableHeld(scopeHex, epoch, key)) this.onBackupable();
+    if ((r === 'verified' || r === 'promoted') && opts.final === true) this.checks.settle(scopeHex, epoch, key);
     return r;
   }
 
-  /** The slot's primary (a COPY: wipe it), or null. */
+  /**
+   * Two nodes can settle on different keys for one epoch; the keyring then
+   * holds both as final and keeps the first one it saw on top for good. So a
+   * key must not be used without asking when the node in use refused it, or
+   * when several are final and this node has not named its own yet.
+   */
+  needsCheck(scopeHex: string, epoch: number, key: Uint8Array): boolean {
+    if (this.checks.isLost(scopeHex, epoch, key)) return true;
+    if (this.checks.isSettled(scopeHex, epoch)) return false;
+    const infos = this.ring.entriesAt(scopeHex, epoch);
+    const finals = infos.filter((x) => x.trusted && x.final).length;
+    wipeInfos(infos);
+    return finals > 1;
+  }
+
+  /**
+   * The key to use at the slot (a COPY: wipe it), or null: the keyring's
+   * primary, unless this node refused it for another one and that one is held
+   * too, trusted and final.
+   */
   primary(scopeHex: string, epoch: number): ChannelKeyInfo | null {
     const infos = this.ring.entriesAt(scopeHex, epoch);
-    const p = infos[0] ?? null;
-    wipeInfos(infos.slice(1));
+    const lost = (x: ChannelKeyInfo) => this.checks.isLost(scopeHex, epoch, x.key);
+    const p = infos[0] && lost(infos[0]) ? infos.find((x) => x.trusted && x.final && !lost(x)) ?? infos[0] : infos[0] ?? null;
+    wipeInfos(infos.filter((x) => x !== p));
     return p;
+  }
+
+  /**
+   * The key to send with, without asking the node: {@link primary} of the
+   * highest epoch up to `maxEpoch` whose keyring primary is trusted and final;
+   * null when the node has to be asked first ({@link needsCheck}). A COPY: wipe it.
+   */
+  bestForSend(scopeHex: string, maxEpoch: number): ChannelKeyHeld | null {
+    const t = this.ring.bestForSend(scopeHex, { finalOnly: true, maxEpoch });
+    if (!t) return null;
+    t.key.fill(0);
+    const p = this.primary(scopeHex, t.epoch);
+    if (p && p.trusted && p.final && !this.needsCheck(scopeHex, t.epoch, p.key)) return { ...p, epoch: t.epoch };
+    p?.key.fill(0);
+    return null;
   }
 
   /** Wipe every key and every check (disconnect / account change). */
@@ -351,15 +420,17 @@ export interface CheckIO {
  *    keyring refuses it).
  * A node-served / vault key never takes the unavailable / none / legacy
  * outcomes (a hostile node could claim them to make us send under its key).
- * A trusted + FINAL primary not marked lost is `sendable` without I/O.
+ * A trusted + FINAL primary is `sendable` without I/O, unless
+ * {@link ChannelKeys.needsCheck}. If the node's winner is another
+ * author-verified key we hold, that one is checked instead.
  */
 export async function checkEntryCore(
   keys: ChannelKeys, scopeHex: string, scope: Uint8Array, epoch: number, io: CheckIO, guard: Guard, generation?: number,
 ): Promise<KeyCheck> {
-  const p = keys.primary(scopeHex, epoch);
+  let p = keys.primary(scopeHex, epoch);
   if (!p) return 'unverified';
   try {
-    if (p.trusted && p.final && !keys.checks.isLost(scopeHex, epoch, p.key)) return 'sendable';
+    if (p.trusted && p.final && !keys.needsCheck(scopeHex, epoch, p.key)) return 'sendable';
     const fetched = !p.authorVerified;
     if (isLegacyEpoch(keys, scopeHex, epoch, p)) return fetched ? 'unverified' : 'legacy';
     let info: KeyCommitmentInfo;
@@ -378,7 +449,20 @@ export async function checkEntryCore(
       return fetched ? 'unverified' : 'none';
     }
     const c = keyCommitmentFromHex(info.key_commitment);
-    if (!c || !keyCommitmentsEqual(computeKeyCommitment(scope, epoch, info.key_ts, p.key), c)) return 'mismatch';
+    if (!c) return 'mismatch';
+    const keyTs = info.key_ts;
+    const wins = (k: Uint8Array) => keyCommitmentsEqual(computeKeyCommitment(scope, epoch, keyTs, k), c);
+    if (!wins(p.key)) {
+      if (fetched) return 'mismatch';
+      const held = keys.ring.entriesAt(scopeHex, epoch);
+      const winner = held.find((x) => x.authorVerified && wins(x.key));
+      wipeInfos(held.filter((x) => x !== winner));
+      if (!winner) return 'mismatch';
+      // Not to be used while the winner is not final yet either.
+      keys.checks.markLost(scopeHex, epoch, p.key);
+      p.key.fill(0);
+      p = winner;
+    }
     const pair: ChannelKeyPair = { keyTs: info.key_ts, commitment: c };
     const final = info.final === true;
     if (fetched) {
@@ -396,7 +480,7 @@ export async function checkEntryCore(
       const r = keys.markVerified(scopeHex, epoch, p.key, pair, { final, generation });
       if (r !== 'verified' && r !== 'promoted') return 'unverified';
     }
-    keys.checks.clearLost(scopeHex, epoch);
+    keys.checks.unlose(scopeHex, epoch, p.key);
     if (final) {
       io.noteAuth(epoch);
       return 'sendable';
@@ -487,7 +571,8 @@ export function cacheEarlyKey(
  * a result that outlived its account is never written. `establish` source
  * (our own key or a winner adopted from an author-verified wrap) with its
  * pair; FINAL when the SDK confirmed it. `'conflict'`: a different key stays
- * primary (both kept — log + gated heal).
+ * the keyring's primary (both kept — log + gated heal); if the new one is this
+ * node's FINAL key, {@link ChannelKeys.primary} uses it from now on.
  */
 export function cacheEstablishedKey(
   keys: ChannelKeys, scopeHex: string, key: EpochKey, confirmed: boolean, guard: Guard, generation?: number,
@@ -636,8 +721,8 @@ export function decideSend(i: {
     : null;
   if (adopt && !i.useOlder) return adopt;
   const maxEpoch = i.nodeHighest + EPOCH_HEADROOM;
-  const t = i.keys.ring.bestForSend(i.scopeHex, { finalOnly: true, maxEpoch });
-  if (t && t.epoch >= i.effFloor && !i.keys.checks.isLost(i.scopeHex, t.epoch, t.key)) {
+  const t = i.keys.bestForSend(i.scopeHex, maxEpoch);
+  if (t && t.epoch >= i.effFloor) {
     return { kind: 'send', key: t.key, epoch: t.epoch };
   }
   t?.key.fill(0);
