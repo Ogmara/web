@@ -8,7 +8,7 @@ import { t } from '../i18n/init';
 import { getClient } from '../lib/api';
 import { avatarUrl } from '../lib/ownAvatar';
 import { authStatus, walletAddress, walletSource, l2Address, getSigner } from '../lib/auth';
-import { kleverAvailable, registerUser, addressToPubkeyHex } from '../lib/klever';
+import { kleverAvailable, registerUser } from '../lib/klever';
 import { loadRegistrationCost } from '../lib/registration';
 import { RegistrationCostPanel } from '../components/RegistrationCostPanel';
 import type { RegistrationCost } from '../lib/registration';
@@ -226,19 +226,18 @@ export const UserProfileView: Component<UserProfileProps> = (props) => {
   };
 
   const handleRegister = async () => {
-    if (!walletAddress()) return;
+    const wallet = walletAddress();
+    if (!wallet) return;
     setRegPending(true);
     setEditError('');
     try {
-      // Use the on-chain wallet address (extension), not the device key
-      const pubkeyHex = addressToPubkeyHex(walletAddress()!);
       // Fee read at confirm time — see WalletView.handleRegister for why.
       // Use the SAME cost the panel displayed. Re-fetching here would let a
       // node show one amount and charge another, and on the builtin-vault
       // path there is no wallet prompt to reveal the difference. Falls back to
       // a fetch only if the panel has not resolved yet.
       const cost = shownCost() ?? (await loadRegistrationCost());
-      const txHash = await registerUser(pubkeyHex, {
+      const txHash = await registerUser(wallet, {
         feeAtomic: cost.known ? cost.feeAtomic : undefined,
         viaNode: cost.operatorAddress ?? undefined,
       });

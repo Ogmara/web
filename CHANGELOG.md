@@ -5,6 +5,19 @@ All notable changes to the Ogmara web application will be documented in this fil
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.93.1] - 2026-12-27
+
+### Fixed
+
+- **Registering on the Wallet page with the Klever Extension stored the device's key as the wallet's public key.** The wallet's own
+  key is stored now, as on the profile page. Existing entries are harmless: only the "verified" badge reads them.
+- **Linking a device by transaction ended in "Not registered"** for a wallet that is not registered on chain. The Wallet
+  page now says that it has to be registered first, instead of offering the link. Opening that form asks the
+  node again, for a wallet registered a moment ago.
+- **With another account selected in the Klever Extension, registering or linking a device ran for that one.** It
+  paid, and got the key of the wallet connected here. The app now stops before anything is paid.
+- After a quick change of the account, the registration status of the previous one could be shown.
+
 ## [0.93.0] - 2026-12-27
 
 Needs contract 0.13.0 for linking a device by transaction: the older contract refuses it, and the network fee is lost.

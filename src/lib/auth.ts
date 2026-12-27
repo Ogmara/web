@@ -604,8 +604,13 @@ export async function disconnectWallet(): Promise<void> {
   setWalletScope(null);
 }
 
+/** Raised by every check and every known result: an older check still running must not
+ *  overwrite a newer answer (a node may not know a registration made just now). */
+let registrationRun = 0;
+
 /** Update on-chain registration status. */
 export function setRegistrationStatus(registered: boolean): void {
+  registrationRun++;
   setIsRegistered(registered);
 }
 
@@ -617,18 +622,23 @@ export function setRegistrationStatus(registered: boolean): void {
 export async function checkRegistrationStatus(): Promise<void> {
   const addr = walletAddress();
   if (!addr) return;
+  const run = ++registrationRun;
+  const outdated = () => run !== registrationRun || walletAddress() !== addr;
   // Wait for a node, then retry transient failures. CRITICAL: never latch
   // `isRegistered=false` just because the node wasn't ready yet (boot race) or
   // a fetch blipped — only set the value from an actual successful response.
   // Otherwise the verify-tick disappears until a manual reload.
   for (let attempt = 0; attempt < 4; attempt++) {
     await awaitNodeUrl();
+    if (outdated()) return;
     if (!getCurrentNodeUrl()) {
       await new Promise((r) => setTimeout(r, 1000));
       continue; // no node landed yet — keep waiting, don't latch
     }
     try {
       const resp = await getClient().getUserProfile(addr);
+      // One account's answer must not mark the one that replaced it.
+      if (outdated()) return;
       setIsRegistered(resp.user.registered_at > 0);
       // Cache the user's OWN avatar image locally while we're (presumably) on a
       // node that has it, so it keeps rendering after switching to a node

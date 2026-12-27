@@ -23,6 +23,7 @@ import {
   disconnectWallet,
   connectKleverExtension,
   setRegistrationStatus,
+  checkRegistrationStatus,
   getSigner,
 } from '../lib/auth';
 import { decodeDeviceLinkCode, signDeviceDelegation, type DeviceDelegationProof } from '@ogmara/sdk';
@@ -111,20 +112,24 @@ export const WalletView: Component = () => {
     }
   };
 
+  const toggleDelegation = () => {
+    // The status may be old: registered on the profile page, or a node that did not know it yet.
+    if (setShowDelegation(!showDelegation()) && !isRegistered()) void checkRegistrationStatus();
+  };
+
   const handleRegister = async () => {
     setError('');
     setTxPending(true);
     setTxResult(null);
     try {
       const registering = walletAddress();
-      const signer = getSigner();
-      if (!signer) throw new Error('No signer available');
+      if (!registering || !getSigner()) throw new Error('No signer available');
       // Use the SAME cost the panel displayed. Re-fetching here would let a
       // node show one amount and charge another, and on the builtin-vault
       // path there is no wallet prompt to reveal the difference. Falls back to
       // a fetch only if the panel has not resolved yet.
       const cost = shownCost() ?? (await loadRegistrationCost());
-      const txHash = await registerUser(signer.publicKeyHex, {
+      const txHash = await registerUser(registering, {
         feeAtomic: cost.known ? cost.feeAtomic : undefined,
         viaNode: cost.operatorAddress ?? undefined,
       });
@@ -303,7 +308,7 @@ export const WalletView: Component = () => {
           <h3>{t('wallet_delegation')}</h3>
           <button
             class="wallet-btn"
-            onClick={() => setShowDelegation(!showDelegation())}
+            onClick={toggleDelegation}
           >
             {showDelegation() ? t('done') : t('wallet_delegate_device')}
           </button>
@@ -311,32 +316,37 @@ export const WalletView: Component = () => {
           <Show when={showDelegation()}>
             <div class="delegation-form">
               <h4>{t('wallet_delegate_device')}</h4>
-              <Show when={walletSource() === 'klever-extension'}>
-                <p class="wallet-hint">{t('wallet_link_this_browser_hint')}</p>
+              <Show
+                when={isRegistered()}
+                fallback={<p class="wallet-hint">{t('wallet_link_register_first')}</p>}
+              >
+                <Show when={walletSource() === 'klever-extension'}>
+                  <p class="wallet-hint">{t('wallet_link_this_browser_hint')}</p>
+                  <button
+                    class="wallet-btn primary"
+                    onClick={() => handleDelegate(ownDeviceProof)}
+                    disabled={txPending()}
+                  >
+                    {t('wallet_link_this_browser')}
+                  </button>
+                </Show>
+                <p class="wallet-hint">{t('wallet_link_code_hint')}</p>
+                <input
+                  type="text"
+                  class="wallet-input"
+                  placeholder={t('wallet_link_code')}
+                  value={linkCodeInput()}
+                  onInput={(e) => setLinkCodeInput(e.currentTarget.value)}
+                />
+                <p class="wallet-hint">{t('wallet_delegate_full_access')}</p>
                 <button
                   class="wallet-btn primary"
-                  onClick={() => handleDelegate(ownDeviceProof)}
-                  disabled={txPending()}
+                  onClick={() => handleDelegate(async () => decodeDeviceLinkCode(linkCodeInput()))}
+                  disabled={txPending() || !linkCodeInput().trim()}
                 >
-                  {t('wallet_link_this_browser')}
+                  {t('wallet_delegate_device')}
                 </button>
               </Show>
-              <p class="wallet-hint">{t('wallet_link_code_hint')}</p>
-              <input
-                type="text"
-                class="wallet-input"
-                placeholder={t('wallet_link_code')}
-                value={linkCodeInput()}
-                onInput={(e) => setLinkCodeInput(e.currentTarget.value)}
-              />
-              <p class="wallet-hint">{t('wallet_delegate_full_access')}</p>
-              <button
-                class="wallet-btn primary"
-                onClick={() => handleDelegate(async () => decodeDeviceLinkCode(linkCodeInput()))}
-                disabled={txPending() || !linkCodeInput().trim()}
-              >
-                {t('wallet_delegate_device')}
-              </button>
 
               <h4 style="margin-top: var(--spacing-md)">{t('wallet_revoke_device')}</h4>
               <input

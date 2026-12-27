@@ -277,6 +277,8 @@ interface ScInvokeParams {
   args: string[];
   /** KLV amount to send in atomic units (1 KLV = 1_000_000). */
   value?: number;
+  /** The wallet the call is made for; the extension must have it selected. */
+  wallet?: string;
 }
 
 // --- Vault-based transaction building (built-in wallet, no extension) ---
@@ -529,6 +531,11 @@ async function invokeContractViaExtension(params: ScInvokeParams): Promise<strin
   // Set network provider and initialize before building TXs
   window.kleverWeb.provider = kleverProvider;
   await window.kleverWeb.initialize();
+  // The extension signs with the account selected in IT, which can differ from
+  // the one connected here: that account would pay, with the arguments of this one.
+  if (params.wallet && (await window.kleverWeb.getWalletAddress()) !== params.wallet) {
+    throw new Error('Another account is selected in the Klever Extension');
+  }
 
   // Encode function call: "functionName@hexArg1@hexArg2..." then base64
   const callData = [params.functionName, ...params.args].join('@');
@@ -672,16 +679,20 @@ export interface RegisterOptions {
  * on-chain registration fee, if governance has set one. Read the latter from
  * the connected node rather than assuming a value.
  *
- * @param publicKeyHex - 64-char hex Ed25519 public key
+ * @param wallet - The klv1 address that registers. Its own key is what gets
+ *   stored; with an external wallet the app's signer is only a device key.
  */
 export async function registerUser(
-  publicKeyHex: string,
+  wallet: string,
   opts: RegisterOptions = {},
 ): Promise<string> {
   // The SC expects a ManagedBuffer containing the 64-char hex string.
   // The VM's @ encoding decodes hex to raw bytes, so we hex-encode the
   // ASCII string so it arrives as 64 bytes (the hex chars themselves).
-  const args = [stringToHex(publicKeyHex)];
+  // Never pay with an account switched to meanwhile (the fee lookup takes a moment).
+  // With the extension, the account selected there is checked right before it signs.
+  if (builtinWalletActive && activeWalletAddress() !== wallet) throw new Error('The active wallet changed; nothing was sent');
+  const args = [stringToHex(addressToPubkeyHex(wallet))];
   // `via_node` is an OptionalValue tail argument, encoded by PRESENCE: append
   // it to credit a node, omit it entirely for the treasury. Sending an empty
   // argument would be a different value, not an absent one.
@@ -689,6 +700,7 @@ export async function registerUser(
   return invokeContract({
     functionName: 'register',
     args,
+    wallet,
     // `|| undefined` so a 0 fee sends no callValue at all.
     value: opts.feeAtomic || undefined,
   });
@@ -813,6 +825,7 @@ export async function delegateDevice(proof: DeviceDelegationProof): Promise<stri
       publicKeyArg(proof.devicePubkeyHex), numberToHex(DEVICE_PERMISSIONS_ALL), numberToHex(0),
       numberToHex(proof.signedAt), proof.signatureHex,
     ],
+    wallet,
   });
 }
 
