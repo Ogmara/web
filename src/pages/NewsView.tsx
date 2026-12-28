@@ -630,7 +630,6 @@ export const NewsView: Component = () => {
           border-bottom: 1px solid var(--color-border);
           cursor: pointer;
         }
-        .news-comment-context:hover { color: var(--color-accent-primary); }
         .news-comment-parent { font-weight: 600; color: var(--color-text-primary); }
         .news-repost-note {
           font-size: var(--font-size-xs);
@@ -747,7 +746,6 @@ export const NewsView: Component = () => {
           border-left: 3px solid var(--color-error);
         }
         .news-title { cursor: pointer; }
-        .news-title:hover { color: var(--color-accent-primary); }
         .news-card-body { line-height: 1.6; margin-bottom: var(--spacing-md); }
         .news-attachments {
           display: flex;
