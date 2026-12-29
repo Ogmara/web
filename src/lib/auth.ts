@@ -7,7 +7,7 @@
 
 import { createSignal } from 'solid-js';
 import type { WalletSigner } from '@ogmara/sdk';
-import { buildDeviceClaim, normalizeWalletSig, randomNonceHex } from '@ogmara/sdk';
+import { OgmaraClient, buildDeviceClaim, normalizeWalletSig, randomNonceHex } from '@ogmara/sdk';
 import {
   vaultInit,
   vaultStore,
@@ -21,6 +21,7 @@ import {
   deviceVaultAdoptFromMainIfEmpty,
 } from './vault';
 import { getClient, awaitNodeUrl, getCurrentNodeUrl, resetClient } from './api';
+import { expectedNetwork } from './clientNetwork';
 import { getSetting, setSetting } from './settings';
 import { connectExtension, signMessage, setBuiltinWalletActive } from './klever';
 import { setActiveSigner, getActiveSigner } from './signerRef';
@@ -421,15 +422,12 @@ async function repairLegacyDevice(legacyDeviceAddress: string): Promise<void> {
   // Host-bound auth (audit 2026-06-07): bind the signature to the node's
   // {network, node_id} + a fresh single-use nonce. Fetch the binding from
   // /health (same node we're about to call).
-  const healthResp = await fetch(`${origin}/api/v1/health`);
-  if (!healthResp.ok) throw new Error(`health fetch failed: ${healthResp.status}`);
-  const health = await healthResp.json() as { node_id?: string; network?: string };
-  if (!health.node_id || !health.network) {
-    throw new Error('node /health did not return node_id/network — node too old for host-bound auth');
-  }
+  const { network, nodeId } = await new OgmaraClient({
+    nodeUrl: origin, expectedNetwork: expectedNetwork(),
+  }).getNodeBinding();
   const nonce = randomNonceHex();
   const authString =
-    `ogmara-auth:${health.network}:${health.node_id}:${nonce}:${timestamp}:DELETE:${path}`;
+    `ogmara-auth:${network}:${nodeId}:${nonce}:${timestamp}:DELETE:${path}`;
 
   // Ask the Klever Extension to sign the auth string AS THE WALLET.
   // This uses the user's klv1... wallet key (not the local device key),

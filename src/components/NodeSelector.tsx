@@ -12,6 +12,7 @@ import {
   getAvailableNodes,
   switchNode,
   removeKnownNode,
+  wrongNodeText,
   getKnownNodes,
   getDefaultNodeUrl,
   setDefaultNodeUrl,
@@ -66,9 +67,24 @@ export const NodeSelector: Component = () => {
   );
   const networkOf = (url: string) => networks.latest?.[url];
 
-  const handleSelect = (url: string) => {
+  /** Counts the choices, so that of two quick clicks the last one counts. */
+  let choice = 0;
+  const [checking, setChecking] = createSignal('');
+  /** False when the app stays on its node. */
+  const handleSelect = async (url: string): Promise<boolean> => {
+    const mine = ++choice;
+    setAddError('');
+    setChecking(url);
+    const wrong = await wrongNodeText(url);
+    if (mine !== choice) return false; // another click, or the list was closed
+    setChecking('');
+    if (wrong) {
+      setAddError(wrong);
+      return false;
+    }
     switchNode(url); // updates activeNodeUrl via switchNodeSilent, then reloads
     setOpen(false);
+    return true;
   };
 
   const handleRefresh = () => {
@@ -84,27 +100,30 @@ export const NodeSelector: Component = () => {
   const tryAddManual = async () => {
     const raw = manualUrl().trim();
     if (!raw) return;
+    const mine = ++choice; // a later click in the list wins
+    const fail = (text: string) => { if (mine === choice) setAddError(text); };
     setAddError('');
+    setChecking('');
     setAdding(true);
+    let timeoutId: ReturnType<typeof setTimeout> | undefined;
     try {
       let url = raw.replace(/\/$/, '');
       if (!/^https?:\/\//i.test(url)) {
         url = `https://${url}`;
       }
       if (!validateNodeUrl(url)) {
-        setAddError(
+        fail(
           t('node_add_failed_invalid_url') ||
             'Invalid URL. Must be http(s), under 256 chars, and a public host.',
         );
         return;
       }
       const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 5000);
+      timeoutId = setTimeout(() => controller.abort(), 5000);
       let resp: Response;
       try {
         resp = await fetch(`${url}/api/v1/health`, { signal: controller.signal });
       } catch (e: any) {
-        clearTimeout(timeoutId);
         const msg = e?.message || String(e);
         let hint = '';
         if (/CORS|Access-Control/i.test(msg)) {
@@ -112,26 +131,25 @@ export const NodeSelector: Component = () => {
         } else if (/mixed content|insecure/i.test(msg)) {
           hint = ' Browser blocks HTTP from HTTPS pages — use https:// for the node URL.';
         }
-        setAddError(`Fetch failed: ${msg}.${hint}`);
+        fail(`Fetch failed: ${msg}.${hint}`);
         return;
       }
-      clearTimeout(timeoutId);
       if (!resp.ok) {
-        setAddError(`Node returned HTTP ${resp.status} for /api/v1/health.`);
+        fail(`Node returned HTTP ${resp.status} for /api/v1/health.`);
         return;
       }
       let body: any;
       try { body = await resp.json(); }
-      catch { setAddError(`Response wasn't JSON — that URL doesn't look like an L2 node.`); return; }
+      catch { fail(`Response wasn't JSON — that URL doesn't look like an L2 node.`); return; }
       if (!body || typeof body.version !== 'string') {
-        setAddError(`Response had no \`version\` field — that URL doesn't look like an L2 node.`);
+        fail(`Response had no \`version\` field — that URL doesn't look like an L2 node.`);
         return;
       }
-      handleSelect(url);
-      setManualUrl('');
+      if (mine === choice && (await handleSelect(url))) setManualUrl('');
     } catch (e: any) {
-      setAddError(`Unexpected error: ${e?.message || String(e)}`);
+      fail(`Unexpected error: ${e?.message || String(e)}`);
     } finally {
+      clearTimeout(timeoutId); // only now: the body may never arrive
       setAdding(false);
     }
   };
@@ -158,6 +176,10 @@ export const NodeSelector: Component = () => {
         const willOpen = !open();
         if (willOpen) handleRefresh(); // first, so the labels are asked once, for the new list
         setOpen(willOpen);
+        if (!willOpen) {
+          choice++;
+          setChecking('');
+        }
       }}>
         <span class="node-dot" />
         <span class="node-url">{currentUrl().replace(/^https?:\/\//, '')}</span>
@@ -230,6 +252,8 @@ export const NodeSelector: Component = () => {
                     </button>
                     <button
                       class="node-option"
+                      aria-busy={checking() === node.url}
+                      style={{ opacity: checking() === node.url ? 0.5 : 1 }}
                       onClick={() => handleSelect(node.url)}
                     >
                       <span class="node-option-left">

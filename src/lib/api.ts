@@ -3,7 +3,8 @@
  */
 
 import { createSignal } from 'solid-js';
-import { OgmaraClient, DEFAULT_NODE_URL, discoverAndPingNodes, pingNode, validateNodeUrl, type NodeWithPing } from '@ogmara/sdk';
+import { t } from '../i18n/init';
+import { NodeMismatchError, OgmaraClient, checkNodeIdentity, DEFAULT_NODE_URL, discoverAndPingNodes, pingNode, validateNodeUrl, type NodeWithPing } from '@ogmara/sdk';
 import {
   chooseNode, FIRST_PING_TIMEOUT_MS, type MeasuredNode, pingAgain, QUICK_LIMIT_MS, quickPick, rememberNodes,
   SEARCH_LIMIT_MS, SLOW_NODE_MS, SOURCE_LIMIT_MS, startCandidates, withLimit,
@@ -308,6 +309,9 @@ export function getLastBootstrapResult(): BootstrapResult | null {
   return lastBootstrapResult();
 }
 
+/** 3 s for the node's answer, 1.5 s for the check of its ID. */
+const CHECKED_LIMIT_MS = 4500;
+
 /** At most this many candidates are asked for their network during boot selection. */
 const MAX_NETWORK_PROBES = 6;
 
@@ -319,7 +323,7 @@ const MAX_NETWORK_PROBES = 6;
  */
 async function onConfiguredNetwork(url: string): Promise<boolean> {
   if (!networkPinned() && savedNetwork() === null) return true; // clientNetwork() reads a saved, not yet pinned value live
-  const h = await withLimit(new OgmaraClient({ nodeUrl: url, timeout: 3000 }).health(), 3000, null);
+  const h = await withLimit(new OgmaraClient({ nodeUrl: url, timeout: 3000 }).checkedHealth(), CHECKED_LIMIT_MS, null);
   return h !== null && h.network === clientNetwork();
 }
 
@@ -345,6 +349,17 @@ async function fastestNode(fresh = false): Promise<MeasuredNode | null> {
 }
 
 /**
+ * Not remembered any longer when it names the ID of another node. Doesn't hold up
+ * the start: the client signs nothing for it, and {@link leaveRefusedNode} follows.
+ */
+function forgetIfWrong(url: string, h: { node_id?: string; network?: string }): void {
+  if (!h.node_id || !h.network) return;
+  void checkNodeIdentity(url, h.node_id, h.network).then(({ status }) => {
+    if (status === 'mismatch') removeKnownNode(url);
+  });
+}
+
+/**
  * The fastest of the nodes remembered from earlier sessions, without waiting for
  * the full search. Null on a first start, or when none answers in time.
  */
@@ -354,6 +369,7 @@ async function rememberedNode(): Promise<string | null> {
     .filter((u) => validateNodeUrl(u));
   return quickPick(urls, saved, async (url) => {
     const h = await new OgmaraClient({ nodeUrl: url, timeout: QUICK_LIMIT_MS }).health();
+    forgetIfWrong(url, h);
     return (!networkPinned() && savedNetwork() === null) || h.network === clientNetwork();
   });
 }
@@ -407,6 +423,8 @@ export async function bootstrapNodeSelection(): Promise<BootstrapResult> {
     missedFavorite = pinned;
   }
 
+  // The remembered nodes' IDs are not checked here, that would wait for Klever; the
+  // client refuses a wrong node and the later search leaves it out.
   // Latency first: the remembered nodes answer in a moment, the full search takes
   // seconds. It runs afterwards (`scheduleRecheck`) and may find a faster one.
   const best = (await rememberedNode()) ?? (await fastestNode())?.url;
@@ -454,6 +472,36 @@ export function keepNodeOfUser(): void {
 /** The favourite that did not answer at the start, '' when there is none. */
 let missedFavorite = '';
 
+let leftAt = 0;
+/** Between two searches for another node: the socket reports a refused node again and again. */
+const LEAVE_EVERY_MS = 60_000;
+/** `refused`, the node in use, names the ID of another node: go to the fastest other one, whoever chose it. */
+export async function leaveRefusedNode(refused: string): Promise<void> {
+  // Before the network is known any network would be accepted; the socket reports again.
+  if (getCurrentNodeUrl() !== refused || !networkPinned() || Date.now() - leftAt < LEAVE_EVERY_MS) return;
+  leftAt = Date.now();
+  const best = await fastestNode(true).catch(() => null);
+  if (best && best.url !== refused && getCurrentNodeUrl() === refused) useNode(best.url);
+}
+
+/** Why a node chosen by the user can't be used, or null (also when it does not answer). */
+export async function wrongNodeText(url: string): Promise<string | null> {
+  try {
+    await new OgmaraClient({ nodeUrl: url, timeout: 3000 }).checkedHealth();
+  } catch (e) {
+    if (e instanceof NodeMismatchError) return t('node_wrong_id', { hosts: e.expected });
+  }
+  return null;
+}
+
+/** Switch without a reload, for a choice the app makes itself. */
+function useNode(url: string): void {
+  switchNodeSilent(url);
+  import('./channelCrypto').then((m) => m.noteNodeChanged()).catch(() => { /* non-critical */ });
+  // Uploads depend on the node.
+  import('./media').then((m) => m.refreshMediaCapability()).catch(() => { /* non-critical */ });
+}
+
 /**
  * Look at all nodes again (registry, peers, remembered) and leave the current one
  * when another is clearly faster. Whether the node in use is now a fast one, or the
@@ -469,12 +517,7 @@ async function recheckNode(): Promise<boolean> {
   const best = favorite ? await favoriteNode(favorite) : await fastestNode(true).catch(() => null);
   // Set or changed by the user meanwhile: that choice stands.
   if (chosenByUser || getDefaultNodeUrl() !== favorite || getCurrentNodeUrl() !== before) return true;
-  if (best && best.url !== before) {
-    switchNodeSilent(best.url);
-    import('./channelCrypto').then((m) => m.noteNodeChanged()).catch(() => { /* non-critical */ });
-    // Uploads depend on the node.
-    import('./media').then((m) => m.refreshMediaCapability()).catch(() => { /* non-critical */ });
-  }
+  if (best && best.url !== before) useNode(best.url);
   return best !== null && (!!favorite || best.ping < SLOW_NODE_MS);
 }
 
@@ -521,8 +564,7 @@ export async function awaitNodeUrl(timeoutMs = 8000): Promise<string> {
  * 1. `discoverAndPingNodes` — pings current node + any peers it
  *    advertises in `/api/v1/network/nodes`. Skipped when there's no
  *    current node yet.
- * 2. `fetchBootstrapNodes` — the list the website serves (a browser can't
- *    read the on-chain registry itself). This REPLACED the dead hardcoded
+ * 2. `fetchBootstrapNodes` — the list the website serves. This REPLACED the dead hardcoded
  *    `DEFAULT_NODE_URL` (`node.ogmara.org`) seed — a single point of
  *    failure that cluttered the picker as a permanently-∞ row.
  * 3. `knownNodes` — every URL the user has successfully switched
@@ -576,9 +618,10 @@ async function searchNodes(): Promise<NodeWithPing[]> {
   const discovered = await currentAndPeers(currentUrl);
 
   const discoveredUrls = new Set(discovered.map((n) => n.url));
-  // The browser must NEVER call Klever's RPC directly — it is CORS-blocked
-  // (no Access-Control-Allow-Origin) and rate-limited (429). Node discovery
-  // instead comes from the connected node's `/network/nodes`
+  // Not from the on-chain registry: Klever's RPC used to be CORS-blocked. It
+  // answers browsers now, seen 2026-12-29 (the SDK checks node IDs there), but limits
+  // requests (429), and the full list needs one per node. Node discovery
+  // comes from the connected node's `/network/nodes`
   // (`discoverAndPingNodes` above), which the NODE derives from the SC
   // registry server-side. For COLD boot (no node reached yet) we seed from a
   // same-origin bootstrap list the website serves — no hardcoded node domain

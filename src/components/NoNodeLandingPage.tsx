@@ -16,7 +16,7 @@
 import { Component, createSignal, Show, onMount, onCleanup } from 'solid-js';
 import { pingNode, validateNodeUrl } from '@ogmara/sdk';
 import { t } from '../i18n/init';
-import { activeNodeUrl, getLastBootstrapResult, switchNode, bootstrapNodeSelection } from '../lib/api';
+import { activeNodeUrl, getLastBootstrapResult, switchNode, wrongNodeText, bootstrapNodeSelection } from '../lib/api';
 
 const OFFICIAL_SITE = 'https://ogmara.org';
 
@@ -47,9 +47,10 @@ export const NoNodeLandingPage: Component = () => {
     }
     setBusy(true);
     const ping = await pingNode(validated, 5000).catch(() => Infinity);
+    const wrong = ping === Infinity ? await wrongNodeText(validated) : null;
     setBusy(false);
     if (ping === Infinity) {
-      setError(t('landing_node_unreachable') || 'Couldn’t reach that node. Check the URL and try again.');
+      setError(wrong || t('landing_node_unreachable') || 'Couldn’t reach that node. Check the URL and try again.');
       return;
     }
     // Reachable → switch (persists + reloads; boot then honors it explicitly).
