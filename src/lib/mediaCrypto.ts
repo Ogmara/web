@@ -4,7 +4,7 @@
  * In an encrypted context (any DM, a private channel, or a public *encrypted*
  * channel) file BYTES must never reach IPFS in the clear. The flow is:
  *
- *   pick → encryptFile(bytes) → uploadMedia(cipher, { encrypted: true })
+ *   pick → stripMediaMetadata(bytes) → encryptFile(bytes) → uploadMedia(cipher, { encrypted: true })
  *        → MediaDescriptor { cid, key, nonce, mime, name, size }
  *
  * The descriptor (per-file key + real mime/filename) rides INSIDE the message's
@@ -18,16 +18,17 @@
  * leaking memory. Composer-preview URLs (local, of the ORIGINAL file) are owned by
  * the composer and revoked there.
  */
-import { encryptFile, decryptMedia, type MediaDescriptor } from '@ogmara/sdk';
+import { encryptFile, decryptMedia, stripMediaMetadata, type MediaDescriptor } from '@ogmara/sdk';
 import { getClient } from './api';
 
 /**
  * Encrypt a picked file and upload the ciphertext as an opaque blob. Returns the
  * {@link MediaDescriptor} to seal inside the message content. The plaintext bytes
- * never leave the device unencrypted.
+ * never leave the device unencrypted. Private photo data (place, time, device) is
+ * removed first: every recipient can decrypt the file, and the node can't clean it.
  */
 export async function uploadEncryptedFile(file: File): Promise<MediaDescriptor> {
-  const bytes = new Uint8Array(await file.arrayBuffer());
+  const bytes = stripMediaMetadata(new Uint8Array(await file.arrayBuffer()));
   const { cipher, key, nonce } = encryptFile(bytes);
   const result = await getClient().uploadMedia(new Blob([cipher as BlobPart]), undefined, { encrypted: true });
   return {

@@ -24,6 +24,7 @@ import { navigate, goBack } from '../lib/router';
 import { resolveProfile, type CachedProfile } from '../lib/profile';
 import { getPayloadContent } from '../lib/payload';
 import { FormattedText } from '../components/FormattedText';
+import { uploadErrorText } from '../lib/uploadError';
 
 interface ChannelSettingsProps {
   channelId: string;
@@ -184,7 +185,7 @@ export const ChannelSettingsView: Component<ChannelSettingsProps> = (props) => {
       // Notify the rest of the app so the sidebar chat-row refetches
       window.dispatchEvent(new Event('ogmara:channels-changed'));
     } catch (e: any) {
-      setLogoMsg(e?.message || t('channel_logo_upload_failed'));
+      setLogoMsg(uploadErrorText(e, 'channel_logo_upload_failed'));
     } finally {
       setLogoUploading(false);
     }

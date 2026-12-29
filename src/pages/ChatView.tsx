@@ -48,6 +48,7 @@ import {
   mergeWindowPage, moreAfter, moreBefore, type JumpFailure,
 } from '../lib/jumpWindow';
 import { NodeSelector } from '../components/NodeSelector';
+import { uploadErrorText } from '../lib/uploadError';
 
 /** Convert a msg_id (hex string, byte array, or Uint8Array) to a consistent hex string. */
 function msgIdToHex(msgId: unknown): string {
@@ -1804,10 +1805,13 @@ export const ChatView: Component<ChatViewProps> = (props) => {
         const result = await getClient().uploadMedia(file, file.name);
         setAttachments((p) => [...p, {
           cid: result.cid, mime_type: file.type || 'application/octet-stream',
-          size_bytes: file.size, filename: file.name, thumbnail_cid: result.thumbnail_cid,
+          size_bytes: result.size || file.size, filename: file.name, thumbnail_cid: result.thumbnail_cid,
         }]);
       }
-    } catch { /* surfaced by MediaUpload's own error path; paste is best-effort */ }
+    } catch (e) {
+      setSendError(uploadErrorText(e));
+      setTimeout(() => setSendError(null), 6000);
+    }
   };
 
   /**

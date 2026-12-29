@@ -20,6 +20,7 @@ import { uploadEncryptedFile } from '../lib/mediaCrypto';
 import { EmojiPicker } from '../components/EmojiPicker';
 import { buildEncryptedDm, buildEncryptedDmEditEnvelope, decryptDmMessage, coverPeerDevices, dmDevicesNeedingUpdate, type DmDisplay } from '../lib/dmCrypto';
 import { resolveProfile, type CachedProfile } from '../lib/profile';
+import { uploadErrorText } from '../lib/uploadError';
 
 interface DmConversationProps {
   peerAddress: string;
@@ -440,7 +441,10 @@ export const DmConversationView: Component<DmConversationProps> = (props) => {
         cid: descriptor.cid, mime_type: descriptor.mime, size_bytes: descriptor.size,
         filename: descriptor.name, descriptor, previewUrl: URL.createObjectURL(file),
       }]);
-    } catch { /* best-effort; MediaUpload surfaces its own errors */ }
+    } catch (e) {
+      setSendError(uploadErrorText(e));
+      setTimeout(() => setSendError(null), 6000);
+    }
   };
 
   const handleSend = async () => {

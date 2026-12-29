@@ -5,6 +5,25 @@ All notable changes to the Ogmara web application will be documented in this fil
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.94.0] - 2026-12-29
+
+### Security
+
+- **Photos and videos lose their private data before the upload** (`@ogmara/sdk` 0.79.0): place, time and camera.
+  This applies to chats, direct messages, news, avatars and channel logos, encrypted or not. The
+  picture is not recompressed.
+  - Subtitles, chapters, 360° photos and videos, and HDR photos keep working. A subtitle track is removed only when it
+    holds camera data such as GPS coordinates. iPhone photos in Apple's own HDR format may lose
+    the HDR effect.
+  - Files that can't be cleaned (TIFF, camera raw, PSD, damaged photos or videos) are not sent, and the app says why.
+  - WebM, AVI, MP3, PDF and SVG files are not cleaned.
+  - Files uploaded earlier keep their data.
+
+### Fixed
+
+- A failed upload from the paste or attach button in chats and direct messages now shows a message. Before, nothing
+  happened.
+
 ## [0.93.5] - 2026-12-29
 
 ### Security
