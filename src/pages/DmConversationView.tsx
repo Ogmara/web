@@ -457,6 +457,8 @@ export const DmConversationView: Component<DmConversationProps> = (props) => {
     const signer = getSigner();
     if (!signer || !walletAddress()) return;
 
+    // The view stays when another conversation is opened during the send.
+    const peer = props.peerAddress;
     setSending(true);
     setSendError(null);
     try {
@@ -465,9 +467,13 @@ export const DmConversationView: Component<DmConversationProps> = (props) => {
       // ride INSIDE the sealed DM content via `media` (the wire attachments are
       // opaque ciphertext), so the node never sees the plaintext bytes or mime/name.
       const media = atts.map((a) => a.descriptor).filter((d): d is MediaDescriptor => !!d);
-      const envelope = await buildEncryptedDm(props.peerAddress, text, undefined, media.length > 0 ? media : undefined);
-      await client.sendDm(props.peerAddress, envelope);
-      setMessageInput('');
+      const envelope = await buildEncryptedDm(peer, text, undefined, media.length > 0 ? media : undefined);
+      await client.sendDm(peer, envelope);
+      setMessageInput((cur) => (cur.trim() === text ? '' : cur));
+      // Composer previews are local object URLs of the originals — revoke on send.
+      for (const a of atts) if (a.previewUrl) URL.revokeObjectURL(a.previewUrl);
+      setAttachments((cur) => cur.filter((a) => !atts.includes(a)));
+      if (props.peerAddress !== peer) return;
 
       // Optimistic: show sent message immediately. The encrypted-media descriptors
       // render via `_media` (the wire attachments would be ciphertext), and the
@@ -479,10 +485,6 @@ export const DmConversationView: Component<DmConversationProps> = (props) => {
         payload: buildOptimisticChatPayload({ content: text }),
         ...(media.length > 0 ? { _media: media } : {}),
       }]);
-
-      // Composer previews are local object URLs of the originals — revoke on send.
-      for (const a of atts) if (a.previewUrl) URL.revokeObjectURL(a.previewUrl);
-      setAttachments([]);
 
       setTimeout(() => {
         inputRef?.focus();
@@ -560,23 +562,24 @@ export const DmConversationView: Component<DmConversationProps> = (props) => {
 
   const handleEdit = async () => {
     const edit = editingMsg();
-    if (!edit || !messageInput().trim()) return;
+    if (!edit || !messageInput().trim() || sending()) return;
+    const peer = props.peerAddress;
     setSending(true);
     try {
       const client = getClient();
       const newText = messageInput().trim();
       // Re-encrypt the new content under the conv_key and send as a DM edit
       // envelope via the same DM POST path as a fresh message.
-      const envelope = await buildEncryptedDmEditEnvelope(props.peerAddress, edit.msgId, newText);
-      await client.sendDm(props.peerAddress, envelope);
+      const envelope = await buildEncryptedDmEditEnvelope(peer, edit.msgId, newText);
+      await client.sendDm(peer, envelope);
       // Optimistic: show the new text immediately. The decrypt effect re-confirms
       // it from the re-encrypted server echo once `last_edited_at` advances.
       setDmDisplays((p) => ({ ...p, [edit.msgId]: { kind: 'text', text: newText } }));
       setLocalMessages((prev) => prev.map((m) =>
         msgIdToHex(m.msg_id) === edit.msgId ? { ...m, edited: true } : m,
       ));
-      setEditingMsg(null);
-      setMessageInput('');
+      setEditingMsg((cur) => (cur?.msgId === edit.msgId ? null : cur));
+      setMessageInput((cur) => (cur.trim() === newText ? '' : cur));
     } catch (err) {
       console.error('DM edit failed:', err);
     }
