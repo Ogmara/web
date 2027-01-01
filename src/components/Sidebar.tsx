@@ -83,10 +83,10 @@ import {
   assignChannel,
   clearPlacement,
   resetToAlphabetical,
-  DEFAULT_CHANNEL_SLUG,
   type OrgChannel,
   type ResolvedGroup,
 } from '../lib/channel-org';
+import { isDefaultChannel } from '../lib/channelCreate';
 import { downloadChannelOrg } from '../lib/settings-sync';
 import { NewsFeedTopics } from './NewsFeedTopics';
 import { hideConversation, isConversationHidden } from '../lib/dm-hide';
@@ -737,7 +737,7 @@ export const Sidebar: Component<{ onNavigate?: () => void }> = (props) => {
     // The flag is only ever set before the address is published, so a
     // wallet that isn't fresh now never becomes fresh: stop re-checking.
     if (!untrack(isFreshAccount)) { freshBaselineDone = me; return; }
-    const def = (allChannels() ?? []).find((ch) => ch.slug === DEFAULT_CHANNEL_SLUG);
+    const def = (allChannels() ?? []).find((ch) => isDefaultChannel(ch));
     if (!def) return;
     freshBaselineDone = me;
     getClient().markChannelRead(def.channel_id).then(() => {
@@ -760,11 +760,11 @@ export const Sidebar: Component<{ onNavigate?: () => void }> = (props) => {
   const channels = createMemo(() => {
     const all = allChannels() || [];
     if (authStatus() !== 'ready') {
-      return all.filter((ch) => ch.slug === DEFAULT_CHANNEL_SLUG);
+      return all.filter((ch) => isDefaultChannel(ch));
     }
     const joined = joinedSignal(); // reactive — memo re-runs when join/leave changes it
     return all.filter((ch) =>
-      ch.slug === DEFAULT_CHANNEL_SLUG || joined.has(ch.channel_id),
+      isDefaultChannel(ch) || joined.has(ch.channel_id),
     );
   });
 

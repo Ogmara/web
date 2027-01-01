@@ -11,7 +11,7 @@
  */
 
 import { createSignal } from 'solid-js';
-import { DEFAULT_CHANNEL_SLUG } from './channel-org';
+import { isDefaultChannel } from './channelCreate';
 import { scopedGet, scopedSet, registerWalletSwitchReset } from './walletScope';
 
 const STORAGE_KEY = 'ogmara_joined_channels';
@@ -90,7 +90,7 @@ export function syncJoinedWithApi(
     // user discovers and joins other public channels explicitly. We still persist
     // below (changed=true) so storage is marked initialised and we don't reseed.
     for (const ch of apiChannels) {
-      if ((ch.slug === DEFAULT_CHANNEL_SLUG || ch.channel_type === 2) && !current.has(ch.channel_id)) {
+      if ((isDefaultChannel(ch) || ch.channel_type === 2) && !current.has(ch.channel_id)) {
         current.add(ch.channel_id);
       }
     }

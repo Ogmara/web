@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { OgmaraClient } from '@ogmara/sdk';
-import { channelInputProblem, isNotFound, isUnpublished } from './channelCreate.ts';
+import { channelInputProblem, channelTextProblem, isDefaultChannel, isNotFound, isUnpublished } from './channelCreate.ts';
 
 const page = readFileSync(new URL('../pages/ChannelCreateView.tsx', import.meta.url), 'utf8');
 
@@ -41,16 +41,16 @@ test('only a channel that was paid for and never published is completed', () => 
 });
 
 test('the page asks the node before it publishes to a channel it did not just pay for', () => {
-  const ask = page.indexOf('if (!registered.paid)');
+  const ask = page.indexOf('if (registered.registeredType !== undefined)');
   assert.ok(ask > page.indexOf('registerChannelOnChain(s, type,') && ask < page.indexOf('getClient().createChannel({'));
-  assert.match(page.slice(ask), /^if \(!registered\.paid\) \{[\s\S]{0,800}?if \(!isUnpublished\(known\.channel\)\) \{ setError\(t\('channel_already_yours'\)\); return; \}/);
+  assert.match(page.slice(ask), /^if \(registered\.registeredType !== undefined\) \{[\s\S]{0,800}?if \(!isUnpublished\(known\.channel\)\) \{ setError\(t\('channel_already_yours'\)\); return; \}/);
 });
 
 test('the type is read once: changing it during the payment has no effect', () => {
   const create = page.slice(page.indexOf('const handleCreate'), page.indexOf('return (\n'));
   assert.equal(create.match(/channelType\(\)/g)?.length, 1);
   // A name registered with another type is never published without asking again.
-  assert.match(create, /if \(known\.channel\.channel_type !== type\) \{[\s\S]{0,200}?return;/);
+  assert.match(create, /if \(registered\.registeredType !== type\) \{[\s\S]{0,200}?return;/);
 });
 
 test('only a real 404 of the node means that it does not know the channel', async () => {
@@ -67,4 +67,25 @@ test('only a real 404 of the node means that it does not know the channel', asyn
   } finally {
     globalThis.fetch = realFetch;
   }
+});
+
+test('a private channel named like the official one is not the official one', () => {
+  assert.equal(isDefaultChannel({ slug: 'ogmara', channel_type: 0, channel_id: 1 }), true);
+  assert.equal(isDefaultChannel({ slug: 'ogmara', channel_type: 2, channel_id: 2 ** 40 }), false);
+  // A node that names another type does not help: the ID range decides too.
+  assert.equal(isDefaultChannel({ slug: 'ogmara', channel_type: 0, channel_id: 2 ** 40 }), false);
+  assert.equal(isDefaultChannel({ slug: 'ogmara', channel_id: 2 ** 40 }), false);
+  assert.equal(isDefaultChannel({ slug: 'other', channel_type: 0, channel_id: 1 }), false);
+});
+
+test('name and description alone: private channels and channel settings', () => {
+  assert.equal(channelTextProblem('a', ''), null);
+  assert.equal(channelTextProblem('я'.repeat(33), ''), 'channel_name_too_long');
+});
+
+test('the form: no check for a private channel, its slug is internal, and a failure keeps a public slug', () => {
+  assert.match(page, /slugField\.setActive\(type !== 2\)/);
+  assert.equal(page.match(/setChannelType\(/g)?.length, 1, 'only chooseType changes the type');
+  assert.match(page, /isPrivate \? newPrivateSlug\(\) : slugView/);
+  assert.match(page, /catch \(e: any\) \{[\s\S]{0,300}?if \(!isPrivate\) \{ slugField\.setSlug\(s\); slugField\.recheck\(\); \}/);
 });

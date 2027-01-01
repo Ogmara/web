@@ -110,7 +110,7 @@ const createChannel = (wallet: string) => klever.registerChannelOnChain('test', 
 const payments: Record<string, () => Promise<string>> = {
   register: () => klever.registerUser(CONNECTED),
   createChannel: async () => {
-    assert.deepEqual(await createChannel(CONNECTED), { id: 7, paid: true });
+    assert.deepEqual(await createChannel(CONNECTED), { id: 7 });
     return 'aa'.repeat(32);
   },
   delegateDevice: () => klever.delegateDevice(proof, CONNECTED),

@@ -12,7 +12,7 @@
 import { encodeTransferNote } from './transferNote';
 import { ex } from './klever-explorer-links';
 import { createTxGuard, type ChainTx } from './txGuard';
-import { findChannel, registerChannel } from './channelOnChain';
+import { findChannel, readChannelType, registerChannel } from './channelOnChain';
 import { t } from '../i18n/init';
 import { createSignal } from 'solid-js';
 import { DEVICE_PERMISSIONS_ALL, verifyDeviceDelegation, type DeviceDelegationProof } from '@ogmara/sdk';
@@ -743,10 +743,35 @@ export async function registerUser(
   });
 }
 
+/** Asks a view of the contract with one argument. Network and contract are read once, at the start. */
+function contractView(): (funcName: string, argHex: string) => Promise<any> {
+  const { node } = kleverProvider;
+  const contract = scAddress;
+  return async (funcName: string, argHex: string) => {
+    const resp = await fetchWithTimeout(`${node}/vm/hex`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ scAddress: contract, funcName, args: [argHex] }),
+    });
+    return resp.json();
+  };
+}
+
+/** Who registered a channel slug, for the form's live check; null = nobody. Throws without a clear answer. */
+export async function lookupChannelSlug(slug: string, wallet: string): Promise<{ id: number; mine: boolean } | null> {
+  const found = await findChannel(stringToHex(slug), contractView());
+  return found && { id: found.id, mine: found.creator === addressToPubkeyHex(wallet) };
+}
+
+export interface RegisteredChannel {
+  id: number;
+  /** Set when this wallet had registered the name before, and nothing was paid now. */
+  registeredType?: 0 | 1;
+}
+
 /**
  * Register a public channel on chain, paid by `wallet`, and return its ID;
- * null when the account changed before anything was paid. `paid` is false when
- * the wallet had registered the name before. The contract itself is asked for
+ * null when the account changed before anything was paid. The contract itself is asked for
  * the ID: a node can answer with another channel of the same name. See
  * channelOnChain.ts.
  */
@@ -756,17 +781,8 @@ export async function registerChannelOnChain(
   wallet: string,
   sameAccount: () => boolean,
   onWaiting: () => void,
-): Promise<{ id: number; paid: boolean } | null> {
-  const { node } = kleverProvider;
-  const contract = scAddress;
-  const view = async (funcName: string, argHex: string) => {
-    const resp = await fetchWithTimeout(`${node}/vm/hex`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ scAddress: contract, funcName, args: [argHex] }),
-    });
-    return resp.json();
-  };
+): Promise<RegisteredChannel | null> {
+  const view = contractView();
   let paid = false;
   const id = await registerChannel({
     owner: addressToPubkeyHex(wallet),
@@ -785,7 +801,8 @@ export async function registerChannelOnChain(
     pendingText: () => t('channel_not_confirmed'),
     onWaiting,
   });
-  return id === null ? null : { id, paid };
+  if (id === null || paid) return id === null ? null : { id };
+  return { id, registeredType: readChannelType(await view('getChannelInfo', numberToHex(id))) };
 }
 
 /**

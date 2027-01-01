@@ -8,6 +8,7 @@
  */
 
 import { Component, createResource, createSignal, createEffect, For, Show } from 'solid-js';
+import { channelTextProblem } from '../lib/channelCreate';
 import { t, currentLanguage } from '../i18n/init';
 import { getClient, getCurrentNodeUrl } from '../lib/api';
 import { buildPrivateChannelInviteUrl } from '@ogmara/sdk';
@@ -140,6 +141,8 @@ export const ChannelSettingsView: Component<ChannelSettingsProps> = (props) => {
   });
 
   const handleSaveInfo = async () => {
+    const problem = channelTextProblem(editName().trim(), editDesc().trim());
+    if (problem) { setInfoMsg(t(problem)); return; }
     setSaving(true);
     setInfoMsg('');
     try {

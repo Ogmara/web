@@ -14,6 +14,11 @@ export const utf8Length = (text: string): number => new TextEncoder().encode(tex
 /** i18n key of the first problem, null when the channel can be created. */
 export function channelInputProblem(slug: string, name: string, description: string): string | null {
   if (!/^[a-z0-9]([a-z0-9-]{0,62}[a-z0-9])?$/.test(slug)) return 'channel_slug_invalid';
+  return channelTextProblem(name, description);
+}
+
+/** The same for name and description alone: private channels, channel settings. */
+export function channelTextProblem(name: string, description: string): string | null {
   if (utf8Length(name) > MAX_NAME_BYTES) return 'channel_name_too_long';
   if (utf8Length(description) > MAX_DESCRIPTION_BYTES) return 'channel_desc_too_long';
   return null;
@@ -35,6 +40,14 @@ const PUBLISHED_FIELDS = [
   'display_name', 'description', 'encryption_enabled', 'history_visibility', 'logo_cid', 'banner_cid', 'website_url', 'tags',
   'threads_enabled',
 ];
+
+/**
+ * The official channel shown to everybody. Its slug alone is no proof: a private
+ * channel can carry any slug, and its ID is never below 2^32.
+ */
+export const isDefaultChannel = (ch: { slug: string; channel_type?: number; channel_id: number }): boolean =>
+  ch.slug === DEFAULT_CHANNEL_SLUG && ch.channel_type !== 2 && ch.channel_id < 2 ** 32;
+export const DEFAULT_CHANNEL_SLUG = 'ogmara';
 
 /** Whether the node answered that it does not know the channel; the SDK's error text is "API error (404): ...". */
 export const isNotFound = (e: unknown): boolean => /^API error \(404\)/.test(e instanceof Error ? e.message : '');

@@ -8,12 +8,13 @@
  * duplicated here to avoid a wallet-vs-device-address mixup).
  */
 
-import { Component, createSignal, Show } from 'solid-js';
+import { Component, createSignal, onCleanup, Show } from 'solid-js';
+import { newPrivateSlug, SlugField, type SlugView } from '@ogmara/sdk';
 import { t } from '../i18n/init';
 import { getClient } from '../lib/api';
 import { authStatus, walletAddress, walletSource, getSigner, isRegistered } from '../lib/auth';
 import { navigate, goBack } from '../lib/router';
-import { kleverAvailable, registerChannelOnChain } from '../lib/klever';
+import { kleverAvailable, lookupChannelSlug, registerChannelOnChain } from '../lib/klever';
 import { channelInputProblem, isNotFound, isUnpublished } from '../lib/channelCreate';
 import { addJoinedChannel } from '../components/Sidebar';
 import { stillSameAccount } from '../lib/accountGuard';
@@ -23,7 +24,6 @@ import { PRIVATE_CHANNEL_ID_FLOOR } from '../lib/privateInvite';
 import { clientNetwork } from '../lib/clientNetwork';
 
 export const ChannelCreateView: Component = () => {
-  const [slug, setSlug] = createSignal('');
   const [displayName, setDisplayName] = createSignal('');
   const [description, setDescription] = createSignal('');
   const [channelType, setChannelType] = createSignal(0); // 0=Public, 1=ReadPublic, 2=Private
@@ -42,10 +42,51 @@ export const ChannelCreateView: Component = () => {
   /** An error of a creation whose account is no longer active; shown outside the form too. */
   const [lostError, setLostError] = createSignal('');
 
+  // The slug field: follows the display name until the user types a slug, and
+  // asks the contract whether it is free. Never for a private channel: its name
+  // must not leave the device, and its slug is internal.
+  const [slugView, setSlugView] = createSignal<SlugView>({ slug: '', state: { kind: 'idle' } });
+  const slugField = new SlugField({
+    lookup: (s) => lookupChannelSlug(s, walletAddress() ?? ''),
+    wallet: () => walletAddress() ?? '',
+    onChange: setSlugView,
+  });
+  onCleanup(() => slugField.dispose());
+  const isPrivateType = () => channelType() === 2;
+  const chooseType = (type: number) => {
+    setChannelType(type);
+    setError('');
+    slugField.setActive(type !== 2);
+  };
+  /** Not while the check runs: a suggested slug may still change then. */
+  const slugReady = () => ['free', 'mine', 'unknown'].includes(slugView().state.kind);
+  const slugNote = (): { text: string; kind: 'ok' | 'bad' | 'info' } | null => {
+    const { state, replaced } = slugView();
+    switch (state.kind) {
+      case 'checking': return { text: t('channel_slug_checking'), kind: 'info' };
+      case 'free': return replaced
+        ? { text: t('channel_slug_replaced', { slug: replaced }), kind: 'info' }
+        : { text: `✓ ${t('channel_slug_free')}`, kind: 'ok' };
+      case 'taken': return { text: `✗ ${t('channel_slug_taken')}`, kind: 'bad' };
+      case 'mine': return { text: t('channel_slug_mine'), kind: 'info' };
+      case 'unknown': return { text: t('channel_slug_unknown'), kind: 'info' };
+      case 'invalid': return { text: t('channel_slug_invalid'), kind: 'bad' };
+      default: return null;
+    }
+  };
+  const freeAlternative = () => {
+    const { state } = slugView();
+    return state.kind === 'taken' || state.kind === 'mine' ? state.alternative : null;
+  };
+
   const handleCreate = async () => {
-    const s = slug().trim().toLowerCase().replace(/[^a-z0-9-]/g, '');
+    // Read once: the form stays usable while the payment is confirmed.
+    const type = channelType();
+    const isPrivate = type === 2;
+    const s = isPrivate ? newPrivateSlug() : slugView().slug;
     const name = displayName().trim();
     const about = description().trim();
+    if (isPrivate && !name) { setError(t('channel_name_required')); return; }
     const problem = channelInputProblem(s, name, about);
     if (problem) { setError(t(problem)); return; }
     if (!getSigner() || !walletAddress()) { setError(t('auth_required')); return; }
@@ -62,14 +103,10 @@ export const ChannelCreateView: Component = () => {
       stillSameAccount(me, walletAddress(), getWalletScope()) &&
       stillSameAccount(signerAtStart, getClient().address);
 
-    // Read once: the select stays usable while the payment is confirmed.
-    const type = channelType();
-    const isPrivate = type === 2;
-
     // Public/ReadOnly channels require an on-chain SC call — either the
     // built-in wallet (signs directly) or the Klever Extension.
     if (!isPrivate && walletSource() !== 'builtin' && !kleverAvailable()) {
-      setError('Klever Extension required for public channel creation');
+      setError(t('channel_extension_required'));
       return;
     }
 
@@ -85,15 +122,15 @@ export const ChannelCreateView: Component = () => {
 
       if (!isPrivate) {
         // Public/ReadOnly channels: on-chain SC call, then the ID from the contract.
-        setStatus('Submitting on-chain transaction...');
+        setStatus(t('channel_create_onchain'));
         const registered = await registerChannelOnChain(s, type, me, sameAccount,
-          () => setStatus('Waiting for confirmation...'));
+          () => setStatus(t('channel_create_confirming')));
         if (!registered) {
           // The account changed before anything was paid.
           setInterrupted('channel_create_interrupted_private');
           return;
         }
-        if (!registered.paid) {
+        if (registered.registeredType !== undefined) {
           // This wallet registered the name before. Complete the channel only
           // if it was never published; a finished one must not be overwritten.
           let known;
@@ -108,8 +145,8 @@ export const ChannelCreateView: Component = () => {
           if (!known?.channel) { setError(t('channel_unknown_to_node')); return; }
           if (!isUnpublished(known.channel)) { setError(t('channel_already_yours')); return; }
           // The registered type counts. Show it and let the user decide.
-          if (known.channel.channel_type !== type) {
-            setChannelType(known.channel.channel_type);
+          if (registered.registeredType !== type) {
+            chooseType(registered.registeredType);
             setError(t('channel_type_registered'));
             return;
           }
@@ -126,7 +163,7 @@ export const ChannelCreateView: Component = () => {
       }
 
       // Publish L2 ChannelCreate envelope with the assigned/derived channel_id
-      setStatus(isPrivate ? 'Creating private channel...' : 'Publishing channel to L2 network...');
+      setStatus(t(isPrivate ? 'channel_create_deriving' : 'channel_create_publishing'));
       // The client is re-read here (verified just above), never a reference
       // captured before the awaits.
       const resp = await getClient().createChannel({
@@ -174,7 +211,10 @@ export const ChannelCreateView: Component = () => {
       window.dispatchEvent(new Event('ogmara:channels-changed'));
       navigate(`/chat/${newId}`);
     } catch (e: any) {
-      const message = e?.message || 'Failed to create channel';
+      const message = e?.message || t('channel_create_failed');
+      // Keep this slug and ask again who holds it: it may be registered by now, and a
+      // new suggestion would make the user pay for a second channel.
+      if (!isPrivate) { slugField.setSlug(s); slugField.recheck(); }
       // The form, and the error in it, can be hidden after an account change.
       if (sameAccount()) setError(message); else setLostError(message);
     } finally {
@@ -213,29 +253,65 @@ export const ChannelCreateView: Component = () => {
 
       <Show when={authStatus() === 'ready' && isRegistered()}>
         <div class="create-form">
-          <label class="create-label">{t('channel_create_slug')}</label>
-          <input
-            class="create-input"
-            type="text"
-            maxLength={64}
-            placeholder="my-channel"
-            value={slug()}
-            onInput={(e) => setSlug(e.currentTarget.value.toLowerCase().replace(/[^a-z0-9-]/g, ''))}
-          />
-          <span class="create-hint">{t('channel_slug_hint')}</span>
+          <label class="create-label" for="channel-type">{t('channel_create_type')}</label>
+          <select
+            id="channel-type"
+            class="create-select"
+            value={channelType()}
+            disabled={submitting()}
+            onChange={(e) => chooseType(parseInt(e.currentTarget.value, 10))}
+          >
+            <option value={0}>{t('channel_type_public')}</option>
+            <option value={1}>{t('channel_type_read_public')}</option>
+            <option value={2}>{t('channel_type_private')}</option>
+          </select>
+          <Show when={isPrivateType()}>
+            <span class="create-hint">{t('channel_private_hint')}</span>
+          </Show>
 
-          <label class="create-label">{t('channel_name_label')}</label>
+          <label class="create-label" for="channel-name">{t('channel_name_label')}</label>
           <input
+            id="channel-name"
             class="create-input"
             type="text"
             maxLength={64}
             placeholder={t('channel_create_name')}
             value={displayName()}
-            onInput={(e) => setDisplayName(e.currentTarget.value)}
+            onInput={(e) => { setError(''); setDisplayName(e.currentTarget.value); slugField.setName(e.currentTarget.value); }}
           />
 
-          <label class="create-label">{t('channel_description_label')}</label>
+          <Show when={!isPrivateType()}>
+            <label class="create-label" for="channel-slug">{t('channel_create_slug')}</label>
+            <input
+              id="channel-slug"
+              class="create-input"
+              type="text"
+              maxLength={64}
+              placeholder="my-channel"
+              aria-describedby="channel-slug-note"
+              value={slugView().slug}
+              onInput={(e) => {
+                setError('');
+                slugField.setSlug(e.currentTarget.value);
+                // The cleaned text can equal the old one; then nothing re-renders.
+                e.currentTarget.value = slugView().slug;
+              }}
+              onBlur={() => slugField.blur()}
+            />
+            <span class="create-hint">{t('channel_slug_hint')}</span>
+            <div id="channel-slug-note" class={`create-slug-note ${slugNote()?.kind ?? ''}`} role="status">{slugNote()?.text}</div>
+            <Show when={freeAlternative()}>
+              {(free) => (
+                <button type="button" class="create-slug-use" onClick={() => slugField.useAlternative()}>
+                  {t('channel_slug_use', { slug: free() })}
+                </button>
+              )}
+            </Show>
+          </Show>
+
+          <label class="create-label" for="channel-description">{t('channel_description_label')}</label>
           <textarea
+            id="channel-description"
             class="create-textarea"
             rows={3}
             maxLength={256}
@@ -244,26 +320,14 @@ export const ChannelCreateView: Component = () => {
             onInput={(e) => setDescription(e.currentTarget.value)}
           />
 
-          <label class="create-label">{t('channel_create_type')}</label>
-          <select
-            class="create-select"
-            value={channelType()}
-            onChange={(e) => setChannelType(parseInt(e.currentTarget.value, 10))}
-          >
-            <option value={0}>{t('channel_type_public')}</option>
-            <option value={1}>{t('channel_type_read_public')}</option>
-            <option value={2}>{t('channel_type_private')}</option>
-          </select>
-
           <Show when={channelType() !== 2 && walletSource() !== 'builtin' && !kleverAvailable()}>
             <div class="create-warning">
-              Klever Extension required for public/read-only channels.
-              Private channels can be created without it.
+              {t('channel_extension_required')}
             </div>
           </Show>
 
           <Show when={error()}>
-            <div class="create-error">{error()}</div>
+            <div class="create-error" role="alert">{error()}</div>
           </Show>
 
           <Show when={status()}>
@@ -273,7 +337,7 @@ export const ChannelCreateView: Component = () => {
           <button
             class="create-submit"
             onClick={handleCreate}
-            disabled={submitting() || !slug().trim() || (channelType() !== 2 && walletSource() !== 'builtin' && !kleverAvailable())}
+            disabled={submitting() || (isPrivateType() ? !displayName().trim() : !slugReady()) || (channelType() !== 2 && walletSource() !== 'builtin' && !kleverAvailable())}
           >
             {submitting() ? status() || t('loading') : t('channel_create')}
           </button>
@@ -312,6 +376,10 @@ export const ChannelCreateView: Component = () => {
         }
         .create-textarea { resize: none; line-height: 1.4; }
         .create-select { cursor: pointer; }
+        .create-slug-note { font-size: var(--font-size-sm); min-height: 1.4em; color: var(--color-text-secondary); }
+        .create-slug-note.ok { color: var(--color-success, #22c55e); }
+        .create-slug-note.bad { color: #f44; }
+        .create-slug-use { align-self: flex-start; font-size: var(--font-size-sm); font-weight: 600; color: var(--color-accent-primary); }
         .create-hint { font-size: var(--font-size-xs); color: var(--color-text-secondary); }
         .create-error {
           white-space: pre-line; overflow-wrap: anywhere;

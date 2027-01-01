@@ -5,6 +5,29 @@ All notable changes to the Ogmara web application will be documented in this fil
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.95.0] - 2027-01-01
+
+### Added
+
+- **Creating a channel suggests a slug.** It is made from the display name while you type, also for Cyrillic and Japanese
+  kana. For Chinese characters there is a neutral suggestion that you can change. What you type yourself is never replaced.
+- **The app shows at once whether a slug is free.** It asks the smart contract. If a suggestion is taken, you get a free
+  one. If the slug you typed is taken, one is offered. A slug you registered
+  before is shown as yours, so you can finish a channel that was interrupted without paying again.
+
+### Changed
+
+- The form asks for the channel type and the name first. Once "Private" is selected, nothing is looked up.
+- **Private channels have no slug field any more.** Their slug was never registered and never unique, so a public channel
+  could always have the same one. The app now makes an internal slug. Existing private channels do not change.
+- Search asks the node and no longer looks only at the first 50 channels (l2-node 0.169.0). It shows up to 50 matches.
+
+### Fixed
+
+- A private channel with the slug `ogmara` can no longer take the place of the official channel in the list.
+- Channel settings: names and descriptions that are too long for the node are refused with a clear message.
+- All texts of the form are translated.
+
 ## [0.94.2] - 2027-01-01
 
 ### Fixed
