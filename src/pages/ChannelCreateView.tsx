@@ -1,7 +1,7 @@
 /**
  * ChannelCreateView — create a new channel (public or private).
  *
- * Public/ReadOnly: on-chain SC call → get channel_id from event → L2 envelope.
+ * Public/ReadOnly: on-chain SC call → channel_id from the contract → L2 envelope.
  * Private: L2-only — `OgmaraClient.createChannel` derives channel_id itself
  * (security fix, l2-node 0.139.0: the derivation must use the resolved
  * WALLET identity, verified node-side — centralized in the SDK rather than
@@ -13,7 +13,8 @@ import { t } from '../i18n/init';
 import { getClient } from '../lib/api';
 import { authStatus, walletAddress, walletSource, getSigner, isRegistered } from '../lib/auth';
 import { navigate, goBack } from '../lib/router';
-import { kleverAvailable, createChannelOnChain, getChannelIdFromTx } from '../lib/klever';
+import { kleverAvailable, registerChannelOnChain } from '../lib/klever';
+import { channelInputProblem, isNotFound, isUnpublished } from '../lib/channelCreate';
 import { addJoinedChannel } from '../components/Sidebar';
 import { stillSameAccount } from '../lib/accountGuard';
 import { getWalletScope } from '../lib/walletScope';
@@ -38,9 +39,15 @@ export const ChannelCreateView: Component = () => {
     'channel_create_interrupted' | 'channel_create_interrupted_private' | 'channel_create_interrupted_published' | null
   >(null);
 
+  /** An error of a creation whose account is no longer active; shown outside the form too. */
+  const [lostError, setLostError] = createSignal('');
+
   const handleCreate = async () => {
     const s = slug().trim().toLowerCase().replace(/[^a-z0-9-]/g, '');
-    if (!s) { setError('Slug is required'); return; }
+    const name = displayName().trim();
+    const about = description().trim();
+    const problem = channelInputProblem(s, name, about);
+    if (problem) { setError(t(problem)); return; }
     if (!getSigner() || !walletAddress()) { setError(t('auth_required')); return; }
     // The account this creation belongs to. `getClient()` is shared and a
     // reconnect re-attaches the signer to it, so after any await below the
@@ -55,7 +62,9 @@ export const ChannelCreateView: Component = () => {
       stillSameAccount(me, walletAddress(), getWalletScope()) &&
       stillSameAccount(signerAtStart, getClient().address);
 
-    const isPrivate = channelType() === 2;
+    // Read once: the select stays usable while the payment is confirmed.
+    const type = channelType();
+    const isPrivate = type === 2;
 
     // Public/ReadOnly channels require an on-chain SC call — either the
     // built-in wallet (signs directly) or the Klever Extension.
@@ -69,17 +78,43 @@ export const ChannelCreateView: Component = () => {
     setSubmitting(true);
     setError('');
     setInterrupted(null);
+    setLostError('');
 
     try {
       let channelId: number | undefined;
 
       if (!isPrivate) {
-        // Public/ReadOnly channels: on-chain SC call → extract channel_id from event
+        // Public/ReadOnly channels: on-chain SC call, then the ID from the contract.
         setStatus('Submitting on-chain transaction...');
-        const txHash = await createChannelOnChain(s, channelType(), me);
-
-        setStatus('Waiting for confirmation...');
-        channelId = await getChannelIdFromTx(txHash, s);
+        const registered = await registerChannelOnChain(s, type, me, sameAccount,
+          () => setStatus('Waiting for confirmation...'));
+        if (!registered) {
+          // The account changed before anything was paid.
+          setInterrupted('channel_create_interrupted_private');
+          return;
+        }
+        if (!registered.paid) {
+          // This wallet registered the name before. Complete the channel only
+          // if it was never published; a finished one must not be overwritten.
+          let known;
+          try {
+            known = await getClient().getChannel(registered.id);
+          } catch (e) {
+            // Any other error says nothing about the channel: shown as it is.
+            if (!isNotFound(e)) throw e;
+          }
+          if (!sameAccount()) { setInterrupted('channel_create_interrupted_private'); return; }
+          // Deleted, or registered a moment ago and not seen by this node yet.
+          if (!known?.channel) { setError(t('channel_unknown_to_node')); return; }
+          if (!isUnpublished(known.channel)) { setError(t('channel_already_yours')); return; }
+          // The registered type counts. Show it and let the user decide.
+          if (known.channel.channel_type !== type) {
+            setChannelType(known.channel.channel_type);
+            setError(t('channel_type_registered'));
+            return;
+          }
+        }
+        channelId = registered.id;
       }
       // Private: channelId stays undefined — createChannel derives it.
 
@@ -97,9 +132,9 @@ export const ChannelCreateView: Component = () => {
       const resp = await getClient().createChannel({
         channelId,
         slug: s,
-        channelType: channelType(),
-        displayName: displayName().trim() || undefined,
-        description: description().trim() || undefined,
+        channelType: type,
+        displayName: name || undefined,
+        description: about || undefined,
         rules: rules().trim() || undefined,
         // P4: all new channels are E2E-encrypted (forced on, no toggle). Public
         // channels are anti-bulk-readout (not member-confidential); private are
@@ -117,7 +152,9 @@ export const ChannelCreateView: Component = () => {
         setInterrupted('channel_create_interrupted_published');
         return;
       }
-      addJoinedChannel(resp.channel_id);
+      // A public channel's ID comes from the contract, not from the node's reply.
+      const newId = channelId ?? resp.channel_id;
+      addJoinedChannel(newId);
       // W1: only pin for an id in the private range — the SDK does not yet hand
       // back the derivation, so a node-echoed id outside it is not trusted.
       if (isPrivate && me && Number.isSafeInteger(resp.channel_id)
@@ -135,9 +172,11 @@ export const ChannelCreateView: Component = () => {
         } catch { /* account changed: nothing written for the other account */ }
       }
       window.dispatchEvent(new Event('ogmara:channels-changed'));
-      navigate(`/chat/${resp.channel_id}`);
+      navigate(`/chat/${newId}`);
     } catch (e: any) {
-      setError(e?.message || 'Failed to create channel');
+      const message = e?.message || 'Failed to create channel';
+      // The form, and the error in it, can be hidden after an account change.
+      if (sameAccount()) setError(message); else setLostError(message);
     } finally {
       setSubmitting(false);
       setStatus('');
@@ -153,6 +192,10 @@ export const ChannelCreateView: Component = () => {
 
       <Show when={interrupted()}>
         {(key) => <div class="create-error">{t(key())}</div>}
+      </Show>
+
+      <Show when={lostError()}>
+        <div class="create-error">{lostError()}</div>
       </Show>
 
       <Show when={authStatus() !== 'ready'}>

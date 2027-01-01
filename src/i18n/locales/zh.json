@@ -574,5 +574,13 @@
   "recovery_restored": "已用恢复码打开密钥备份。",
   "recovery_check_code": "请检查恢复码——似乎有输入错误。",
   "tx_unknown": "网络的响应丢失。您的交易可能已经完成。再次发送之前，请先在区块浏览器中查看。",
-  "tx_earlier_done": "您之前的交易其实已经完成。这次没有发送任何内容。"
+  "tx_earlier_done": "您之前的交易其实已经完成。这次没有发送任何内容。",
+  "channel_name_taken": "该频道名称已被占用。未支付任何费用。",
+  "channel_not_confirmed": "网络尚未确认该频道。请检查你的钱包，几分钟后再试。",
+  "channel_slug_invalid": "只能使用 a-z、0-9 和连字符，且开头和结尾不能是连字符。",
+  "channel_name_too_long": "该名称过长。",
+  "channel_desc_too_long": "该描述过长。",
+  "channel_already_yours": "你已经有一个使用此名称的频道。",
+  "channel_unknown_to_node": "你之前已注册此名称，但该节点不知道这个频道。如果是刚刚注册的，请几分钟后再试。已删除频道的名称不能再次使用。本次未支付任何费用。",
+  "channel_type_registered": "你注册此名称时使用的是现在选中的频道类型。请确认后再次创建频道。本次未支付任何费用。"
 }

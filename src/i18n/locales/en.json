@@ -578,5 +578,13 @@
   "recovery_restored": "Key backup opened with your recovery code.",
   "recovery_check_code": "Check the code — it looks mistyped.",
   "tx_unknown": "The answer from the network got lost. Your transaction may have gone through. Check it in the explorer before you send again.",
-  "tx_earlier_done": "Your previous transaction did go through. Nothing was sent now."
+  "tx_earlier_done": "Your previous transaction did go through. Nothing was sent now.",
+  "channel_name_taken": "This channel name is already taken. Nothing was paid.",
+  "channel_not_confirmed": "The network has not confirmed the channel yet. Check your wallet, then try again in a few minutes.",
+  "channel_slug_invalid": "Only a-z, 0-9 and hyphens, with no hyphen at the start or end.",
+  "channel_name_too_long": "This name is too long.",
+  "channel_desc_too_long": "This description is too long.",
+  "channel_already_yours": "You already have a channel with this name.",
+  "channel_unknown_to_node": "You registered this name before, but this node does not know the channel. If that was just now, try again in a few minutes. The name of a deleted channel can't be used again. Nothing was paid now.",
+  "channel_type_registered": "You registered this name with the channel type now selected. Check it and create the channel again. Nothing was paid now."
 }

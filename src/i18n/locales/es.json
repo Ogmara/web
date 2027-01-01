@@ -578,5 +578,13 @@
   "recovery_restored": "Copia de claves abierta con tu código de recuperación.",
   "recovery_check_code": "Revisa el código: parece mal escrito.",
   "tx_unknown": "Se perdió la respuesta de la red. Es posible que tu transacción se haya realizado. Compruébala en el explorador antes de volver a enviar.",
-  "tx_earlier_done": "Tu transacción anterior sí se realizó. Ahora no se ha enviado nada."
+  "tx_earlier_done": "Tu transacción anterior sí se realizó. Ahora no se ha enviado nada.",
+  "channel_name_taken": "Este nombre de canal ya está en uso. No se ha pagado nada.",
+  "channel_not_confirmed": "La red aún no ha confirmado el canal. Revisa tu billetera e inténtalo de nuevo en unos minutos.",
+  "channel_slug_invalid": "Solo a-z, 0-9 y guiones, sin guion al principio ni al final.",
+  "channel_name_too_long": "Este nombre es demasiado largo.",
+  "channel_desc_too_long": "Esta descripción es demasiado larga.",
+  "channel_already_yours": "Ya tienes un canal con este nombre.",
+  "channel_unknown_to_node": "Ya registraste este nombre, pero este nodo no conoce el canal. Si fue hace un momento, inténtalo de nuevo en unos minutos. El nombre de un canal eliminado no se puede volver a usar. Ahora no se ha pagado nada.",
+  "channel_type_registered": "Registraste este nombre con el tipo de canal que ahora está seleccionado. Compruébalo y vuelve a crear el canal. Ahora no se ha pagado nada."
 }

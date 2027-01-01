@@ -5,6 +5,23 @@ All notable changes to the Ogmara web application will be documented in this fil
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.94.2] - 2027-01-01
+
+### Fixed
+
+- **Creating a public channel no longer mixes it up with another channel of the same name.** The app asked the node for the
+  new channel by its name and could get a private channel you are in, or one that someone else registered at the same
+  moment. Creation then failed after the payment, or opened the other channel. The app now asks the contract, before and
+  after the payment, and checks that the new channel belongs to your wallet.
+- **Names and descriptions that are too long are refused before the payment.** The node counts bytes, so 33 Cyrillic or 22
+  Chinese characters were already too long, and the channel was paid for but stayed without a name.
+- A name that is taken, or that starts or ends with a hyphen, is reported as such. With the built-in wallet the app showed
+  a message about wrong transaction fees instead. The same applies to every other contract call that is refused.
+- **Creating a channel whose name you already registered** completes it if it was paid for but never published. A finished
+  channel is left alone, and the app says that you already have it.
+- Changing the channel type while the payment is being confirmed no longer leaves the paid channel unpublished.
+- An error during the creation stays visible when the account changes meanwhile.
+
 ## [0.94.1] - 2026-12-30
 
 ### Fixed

@@ -12,13 +12,13 @@
 import { encodeTransferNote } from './transferNote';
 import { ex } from './klever-explorer-links';
 import { createTxGuard, type ChainTx } from './txGuard';
+import { findChannel, registerChannel } from './channelOnChain';
 import { t } from '../i18n/init';
 import { createSignal } from 'solid-js';
 import { DEVICE_PERMISSIONS_ALL, verifyDeviceDelegation, type DeviceDelegationProof } from '@ogmara/sdk';
 import { publicKeyArg } from './contractKeyArg';
 import { activeKeySpelling, isUnrevokedDelegation, waitForTransaction } from './contractTx';
 import { getSetting } from './settings';
-import { getClient } from './api';
 import { vaultGetSigner } from './vault';
 
 // --- TypeScript declarations for Klever Extension ---
@@ -445,9 +445,13 @@ async function broadcastViaVault(
   try { sendData = JSON.parse(sendText); } catch { sendData = null; }
 
   const rawTx = sendData?.data?.result;
-  if (!rawTx?.RawData && !rawTx?.rawData) {
+  // A refused call comes back as HTTP 400 WITH a transaction that has no fees.
+  // Signing that one only hides the contract's reason behind a fee error.
+  if (!sendResp.ok || (!rawTx?.RawData && !rawTx?.rawData)) {
     if (!sendResp.ok || sendData?.error) {
-      throw new Error(parseKleverError(sendText, sendResp.status));
+      // Only the reason: the transaction next to it contains words like "Nonce".
+      const reason = sendData?.error ? JSON.stringify({ error: sendData.error }) : sendText;
+      throw new Error(parseKleverError(reason, sendResp.status));
     }
     throw new Error('Node did not return a transaction to sign');
   }
@@ -740,50 +744,48 @@ export async function registerUser(
 }
 
 /**
- * Create a channel on the Ogmara smart contract.
- * Cost: ~4.8 KLV.
- * @param slug - Channel slug (lowercase alphanumeric + hyphens)
- * @param channelType - 0 = Public, 1 = ReadPublic
- * @param wallet - The connected wallet: it pays and owns the channel
+ * Register a public channel on chain, paid by `wallet`, and return its ID;
+ * null when the account changed before anything was paid. `paid` is false when
+ * the wallet had registered the name before. The contract itself is asked for
+ * the ID: a node can answer with another channel of the same name. See
+ * channelOnChain.ts.
  */
-export async function createChannelOnChain(slug: string, channelType: number, wallet: string): Promise<string> {
-  return invokeContract({
-    functionName: 'createChannel',
-    args: [stringToHex(slug), numberToHex(channelType)],
-    wallet,
+export async function registerChannelOnChain(
+  slug: string,
+  channelType: number,
+  wallet: string,
+  sameAccount: () => boolean,
+  onWaiting: () => void,
+): Promise<{ id: number; paid: boolean } | null> {
+  const { node } = kleverProvider;
+  const contract = scAddress;
+  const view = async (funcName: string, argHex: string) => {
+    const resp = await fetchWithTimeout(`${node}/vm/hex`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ scAddress: contract, funcName, args: [argHex] }),
+    });
+    return resp.json();
+  };
+  let paid = false;
+  const id = await registerChannel({
+    owner: addressToPubkeyHex(wallet),
+    find: () => findChannel(stringToHex(slug), view),
+    sameAccount,
+    create: () => {
+      paid = true;
+      return invokeContract({
+        functionName: 'createChannel',
+        args: [stringToHex(slug), numberToHex(channelType)],
+        wallet,
+      });
+    },
+    wait: waitForTxResult,
+    takenText: () => t('channel_name_taken'),
+    pendingText: () => t('channel_not_confirmed'),
+    onWaiting,
   });
-}
-
-/**
- * Resolve a freshly-created channel's SC-assigned `channel_id` by polling the
- * connected Ogmara NODE for the channel by slug.
- *
- * The browser cannot query Klever's RPC directly (CORS-blocked), so we don't
- * poll the TX status or the SC view here. Instead the node's chain scanner
- * records the channel (slug + channel_id) once it sees the on-chain creation —
- * so a successful by-slug lookup BOTH confirms the TX landed AND yields the id,
- * with no browser→Klever call. `txHash` is unused now (kept for call-site
- * compatibility).
- */
-export async function getChannelIdFromTx(_txHash: string, slug: string): Promise<number> {
-  const maxAttempts = 30;
-  const delay = 2000;
-  for (let i = 0; i < maxAttempts; i++) {
-    try {
-      const ch = await getClient().getChannelBySlug(slug);
-      if (ch && typeof ch.channel_id === 'number') return ch.channel_id;
-    } catch {
-      // Node not reachable yet, or still catching up on chain scan — retry.
-    }
-    await sleep(delay);
-  }
-  throw new Error(
-    'Channel not found on the node yet — it may still be scanning the chain. Try again shortly.',
-  );
-}
-
-function sleep(ms: number): Promise<void> {
-  return new Promise(r => setTimeout(r, ms));
+  return id === null ? null : { id, paid };
 }
 
 /**

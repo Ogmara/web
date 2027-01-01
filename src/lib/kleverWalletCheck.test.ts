@@ -57,11 +57,23 @@ g.kleverWeb = {
 };
 /** Who the built-in wallet asked the Klever node to build a transaction for. */
 let senders: string[] = [];
+/** HTTP status of the Klever node's answer that holds an error and a transaction. */
+let buildStatus = 400;
+let decoded = 0;
 g.fetch = async (url: string, init?: any) => {
   if (String(url).includes('/transaction/send')) {
     senders.push(JSON.parse(init.body).sender);
-    return new Response(JSON.stringify({ error: 'stop here' }), { status: 400 });
+    // As the Klever node refuses a call: the reason together with an unusable transaction.
+    return new Response(JSON.stringify({ data: { result: { RawData: { Nonce: 1 } }, txHash: '' }, error: 'stop here' }), { status: buildStatus });
   }
+  if (String(url).includes('/transaction/decode')) { decoded++; return new Response('{}'); }
+  // The contract knows the channel once it was paid for.
+  if (String(url).includes('/vm/hex')) {
+    const ask = JSON.parse(init.body).funcName;
+    if (!calls.includes('broadcast')) return new Response(JSON.stringify({ data: { data: null }, error: 'VMUserError:Channel not found' }));
+    return new Response(JSON.stringify({ data: { data: ask === 'getChannelBySlug' ? '07' : klever.addressToPubkeyHex(CONNECTED) }, error: '' }));
+  }
+  if (String(url).includes('/v1.0/transaction/')) return new Response(JSON.stringify({ data: { transaction: { status: 'success' } } }));
   if (String(url).includes('/address/')) return new Response(JSON.stringify({ data: { account: { nonce: 1 } } }));
   // The delegation lookup before a revoke: "not found" under every spelling.
   return new Response(JSON.stringify({ data: { data: { returnData: [] } } }));
@@ -94,9 +106,13 @@ const proof = await signDeviceDelegation(await WalletSigner.fromHex('33'.repeat(
   contract: klever.contractAddress(), wallet: CONNECTED,
 });
 
+const createChannel = (wallet: string) => klever.registerChannelOnChain('test', 0, wallet, () => true, () => {});
 const payments: Record<string, () => Promise<string>> = {
   register: () => klever.registerUser(CONNECTED),
-  createChannel: () => klever.createChannelOnChain('test', 0, CONNECTED),
+  createChannel: async () => {
+    assert.deepEqual(await createChannel(CONNECTED), { id: 7, paid: true });
+    return 'aa'.repeat(32);
+  },
   delegateDevice: () => klever.delegateDevice(proof, CONNECTED),
   revokeDevice: () => klever.revokeDevice(DEVICE, CONNECTED),
   updatePublicKey: () => klever.updatePublicKey(DEVICE, CONNECTED),
@@ -149,12 +165,32 @@ for (const [name, pay] of Object.entries(payments)) {
 test('built-in wallet: it pays for itself, and nothing is sent for one it replaced', async () => {
   const first = await vaultStore('11'.repeat(32));
   klever.setBuiltinWalletActive(true);
-  await assert.rejects(klever.createChannelOnChain('test', 0, first), /stop here/);
+  await assert.rejects(createChannel(first), /stop here/);
   assert.deepEqual(senders, [first]);
 
   await vaultStore('22'.repeat(32));
-  await assert.rejects(klever.createChannelOnChain('test', 0, first), /active wallet changed/);
+  await assert.rejects(createChannel(first), /active wallet changed/);
   await assert.rejects(klever.sendTip(OTHER, '', 0, '', 1, first), /active wallet changed/);
   assert.deepEqual(senders, [first]);
   assert.deepEqual(calls, []);
+});
+
+test('built-in wallet: a refused call is never signed, a built one is, also when the answer has an error text', async () => {
+  const wallet = await vaultStore('44'.repeat(32));
+  klever.setBuiltinWalletActive(true);
+  const now = Date.now;
+  try {
+    // Past the pause between two transactions.
+    Date.now = () => now() + 60_000;
+    decoded = 0;
+    await assert.rejects(createChannel(wallet), /stop here/);
+    assert.equal(decoded, 0);
+    Date.now = () => now() + 120_000;
+    buildStatus = 200;
+    await assert.rejects(createChannel(wallet), /TX hash/);
+    assert.equal(decoded, 1);
+  } finally {
+    Date.now = now;
+    buildStatus = 400;
+  }
 });

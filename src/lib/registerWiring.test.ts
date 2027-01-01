@@ -33,7 +33,7 @@ test('pages name the wallet connected in the app for every payment', () => {
   for (const page of news) assert.match(page, /const wallet = walletAddress\(\);[\s\S]{0,120}?await sendTip\([^;]*, wallet\);/);
   assert.match(pages.wallet, /const wallet = walletAddress\(\);[\s\S]{0,500}?await revokeDevice\(key, wallet\);/);
   assert.match(pages.wallet, /const wallet = walletAddress\(\);[\s\S]{0,400}?await delegateDevice\(proof, wallet\);/);
-  assert.match(src('../pages/ChannelCreateView.tsx'), /const me = walletAddress\(\);[\s\S]*?createChannelOnChain\(s, channelType\(\), me\);/);
+  assert.match(src('../pages/ChannelCreateView.tsx'), /const me = walletAddress\(\);[\s\S]*?registerChannelOnChain\(s, type, me, sameAccount,/);
 });
 
 test('a registration check that another one replaced writes nothing', () => {
